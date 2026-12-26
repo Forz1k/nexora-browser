@@ -45,14 +45,14 @@ def trial(exe, expected, attempt):
         assert app.text(6) == "Office Lite"
         with tempfile.TemporaryDirectory(prefix="nxb-reload-frame-") as tmp:
             shot = Path(tmp) / "owned.png"
-            # Home + five cards fits one native six-slot tab strip.
+            # Home + five cards; the adaptive strip can recycle slots at a narrow viewport.
             for idx in range(1, 6):
                 stage = "open_readers"
                 r.send_bounded(app.h, r.c.WM_COMMAND, 32)
                 r.lab.checked_wait(lambda: r.nav_ready(app, idx, idx, shot), 25)
             for cycle in range(6):
                 stage = "unpainted_native_home"
-                app.click(100)
+                r.click_row(app,0)
                 r.lab.checked_wait(lambda: r.caption(app, 0, 5) and app.text(14) == ""
                                     and not r.painted(app, shot), 20)
                 stage = "await_actual_auto_discard"
@@ -61,7 +61,7 @@ def trial(exe, expected, attempt):
                 def observed():
                     for offset in range(5):
                         i = 1 + ((cycle + offset) % 5)
-                        if app.text(100 + i).startswith("↥ "):
+                        if app.text(r.seek_row(app,i)).startswith("↥ "):
                             return i
                     return None
                 idx = r.lab.checked_wait(observed, 28)
@@ -71,12 +71,12 @@ def trial(exe, expected, attempt):
                     raise RuntimeError("Native controller and discarded counts disagree")
                 # Modal stats is closed before timing; the negative Home is
                 # checked again so a stale surface cannot satisfy cold paint.
-                if not (app.text(100 + idx).startswith("↥ ") and r.caption(app, 0, 5)
+                if not (app.text(r.seek_row(app,idx)).startswith("↥ ") and r.caption(app, 0, 5)
                         and not r.painted(app, shot)):
                     raise RuntimeError("No longer cold just before click")
                 stage = "cold_action_to_paint"
                 t = time.monotonic()
-                r.send_bounded(app.control(100+idx), r.c.BM_CLICK)
+                r.click_row(app,idx)
                 r.lab.checked_wait(lambda: r.nav_ready(app, idx, 5, shot), 25)
                 ms = round(1000*(time.monotonic()-t), 2)
                 result["elapsed_ms"].append(ms)

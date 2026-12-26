@@ -15,6 +15,8 @@ document.title='Draft ready';d.value='SYNTHETIC-DRAFT';
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){document.title=d.value==='SYNTHETIC-DRAFT'?'Draft retained':'Draft lost';}});
 </script>"""
         self.send_response(200);self.send_header('Content-Type','text/html');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(doc)));self.end_headers();self.wfile.write(doc)
+from menu_v04 import choose as menu
+
 def run():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Page);server.requests=0
     threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -34,7 +36,9 @@ def run():
             except TimeoutError:
                 cap=g.GetWindowText(app.h);label=app.text(100+idx)
                 print("RESOURCE_DIAGNOSTIC",idx,{"blocked":'Схема или адрес запрещены' in cap,"failed":'Не удалось' in cap or 'недоступны' in cap or 'не загружена' in cap,"empty":label=='Новая вкладка',"loading":app.text(4)!='Обновить',"selected":cap.endswith(f'{idx+1} / {idx+1}')},flush=True);raise
-            if idx==1:app.click(10) # protect first reader
+            if idx==1:
+                menu(app,"Закрепить / открепить")
+                wait(lambda:app.text(10)=="Открепить" and app.text(101).startswith("• "),8) # observe actual protection before any reclaim
         wait(lambda:app.text(102).startswith('↥') or app.text(103).startswith('↥'),25)
         passed('host-owned hidden reader really discarded')
         assert not app.text(101).startswith('↥');passed('pinned reader not discarded')

@@ -70,6 +70,12 @@ def counter(app,old):
     # Use the same control and WM_CLOSE sequence as the known V0.2 recovery check.
     # A Win32 MessageBox HWND can exist before its static children are populated.
     g.PostMessage(app.control(7),c.BM_CLICK,0,0)
+    # New native surface and historic MessageBox are different UI implementations.
+    # Never confuse the baseline modal with a candidate inline inspector.
+    from inspector_v04 import inline, inspector
+    if not old and inline(app):
+        with inspector(app, opened=True) as body:
+            return compact_counts(body, False)
     def owned():
         # A visible dialog alone isn't enough: use PID + class + exact caption + owner.
         for h in visible(app.p.pid,'#32770'):
@@ -120,9 +126,53 @@ def counter(app,old):
 def caption(app,idx,n):
     return bool(re.search(rf'\b{idx+1}\s*/\s*{n+1}\s*$',g.GetWindowText(app.h)))
 
+def visible_rows(app):
+    """Map real currently visible tab controls to logical positions; QA never materializes a hidden tab to inspect it."""
+    from inspector_v04 import inline
+    prop=ctypes.windll.user32.GetPropW; prop.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p];prop.restype=ctypes.c_void_p
+    modern=bool(inline(app))
+    caption_text=g.GetWindowText(app.h);current=re.search(r'(\d+)\s*/\s*(\d+)\s*$',caption_text)
+    mapping={}
+    for slot in range(24 if modern else 6):
+        try:h=app.control(100+slot)
+        except OSError:continue
+        if not h or not g.IsWindowVisible(h):continue
+        if modern:
+            pos=prop(h,'NEXORA.LogicalTabIndex')
+            if not pos:continue
+            idx=pos-1
+        else:
+            if not current:continue
+            idx=6*((int(current[1])-1)//6)+slot   # only legacy V03 fixed strip
+        if idx in mapping:raise ValueError('duplicate logical row')
+        mapping[idx]=100+slot
+    return mapping
+
+def seek_row(app,idx):
+    """Bring a logical row into VIEW without selecting or navigating a document."""
+    from inspector_v04 import inline
+    for _ in range(100):
+        rows=visible_rows(app)
+        if idx in rows:return rows[idx]
+        if not rows or not inline(app):raise ValueError('target row not observable')
+        before=tuple(sorted(rows));direction=59 if idx<min(rows) else 60
+        send_bounded(app.h,c.WM_COMMAND,direction)
+        lab.checked_wait(lambda:tuple(sorted(visible_rows(app)))!=before,4)
+    raise ValueError('exhausted bounded tab strip')
+
+def click_row(app,idx):
+    control=seek_row(app,idx)
+    # Re-check binding after a control was recycled, before the actual user action.
+    if visible_rows(app).get(idx)!=control:raise ValueError('changed logical target')
+    send_bounded(app.control(control),c.BM_CLICK)
+
+def row_text(app,idx):
+    active=visible_rows(app).get(idx)
+    return app.text(active) if active is not None else ''
+
 def nav_ready(app,idx,total,shot,url=None):
     if not (caption(app,idx,total) and app.text(4)=="Обновить"
-            and app.text(100+idx%6)=="NEXORA READER READY"):
+            and row_text(app,idx)=="NEXORA READER READY"):
         return False
     if url is not None and app.text(14)!=url:return False
     return painted(app,shot)
@@ -183,10 +233,10 @@ def trial(n,attempt,arm,exe,base_exe):
             # Sample switch/action-to-paint separately, not DOM timing; 6/trial = 30 events/arm.
             stage='switch'
             for idx in [n-1,n]*3:
-                label=app.text(100+idx%6)
+                label=app.text(seek_row(app,idx))
                 cold=label.startswith('↥')
                 t=time.monotonic()
-                send_bounded(app.control(100+idx%6),c.BM_CLICK)
+                click_row(app,idx)
                 lab.checked_wait(lambda:nav_ready(app,idx,n,shot,None if isreader else base+str(idx)),25)
                 row['switches'].append(dict(was_discarded=cold,ms=round(1000*(time.monotonic()-t),2)))
         row['result']='OK'
@@ -198,7 +248,7 @@ def trial(n,attempt,arm,exe,base_exe):
         row['winerror']=code if type(code) is int else None
         if stage in ('load','switch') and app:
             try:row['last_probe']=dict(selected=caption(app,i,i) if stage=='load' else caption(app,idx,n),
-                fixture_title=app.text(100+(i if stage=='load' else idx)%6)=='NEXORA READER READY',
+                fixture_title=row_text(app,i if stage=='load' else idx)=='NEXORA READER READY',
                 navigation_finished=app.text(4)=='Обновить')
             except Exception:pass
     finally:

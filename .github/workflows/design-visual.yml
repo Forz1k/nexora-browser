@@ -1,0 +1,46 @@
+name: Native synthetic visual acceptance
+on:
+  push:
+    branches: [feature/v0.4-native-design]
+    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/design-visual.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'tests/design_v04.py', 'tests/lazy_design_v04.py', 'benchmarks/design_compare.py', 'benchmarks/design_protocol.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: '1'
+jobs:
+  visual-and-lazy:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p nexora
+      - run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - id: visual
+        run: python tests/design_v04.py
+      - name: Only authorized synthetic PNGs and their safe manifest; no binary, profile or desktop
+        if: ${{ !cancelled() && hashFiles('qa/design-synthetic/manifest.json') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nexora-v04-synthetic-window
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            qa/design-synthetic/home-horizontal.png
+            qa/design-synthetic/home-vertical.png
+            qa/design-synthetic/home-collapsed.png
+            qa/design-synthetic/theme.png
+            qa/design-synthetic/settings.png
+            qa/design-synthetic/resource.png
+            qa/design-synthetic/history.png
+            qa/design-synthetic/bookmarks.png
+            qa/design-synthetic/home-light.png
+            qa/design-synthetic/web.png
+            qa/design-synthetic/small-guide.png
+            qa/design-synthetic/manifest.json
+      - if: ${{ !cancelled() }}
+        run: python tests/lazy_design_v04.py

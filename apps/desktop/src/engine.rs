@@ -444,6 +444,28 @@ pub unsafe fn attach(
     })
 }
 impl View {
+    /// Chromium owns its find bar; no frame script or page content flows through the shell.
+    pub unsafe fn find_bar(&self, env: &Environment, hwnd: HWND, key: Key) -> Result<()> {
+        let options = env
+            .cast::<ICoreWebView2Environment15>()?
+            .CreateFindOptions()?;
+        options.SetFindTerm(&HSTRING::from(""))?;
+        options.SetSuppressDefaultFindDialog(false)?;
+        let find = self.web.cast::<ICoreWebView2_28>()?.Find()?;
+        find.Start(
+            &options,
+            &FindStartCompletedHandler::create(Box::new(move |result| {
+                if result.is_err() {
+                    emit(
+                        hwnd.0,
+                        Event::Notice(key, "Не удалось открыть поиск WebView2"),
+                    );
+                }
+                Ok(())
+            })),
+        )
+    }
+
     pub unsafe fn visibility(&self, desired: bool) -> Result<()> {
         if self.visible.get() != Some(desired) {
             self.ctrl.SetIsVisible(desired)?;

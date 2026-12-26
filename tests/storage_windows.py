@@ -98,6 +98,23 @@ def run():
                data.get("history") == [] and data.get("bookmarks") == ["https://synthetic.invalid/keep"])
         shell.close()
         record("clear scenario graceful exit", shell.p.returncode == 0)
+
+        # Both sessions share only the synthetic profile above, not the machine user's profile.
+        import psutil
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+            shell = Browser("--profile=Work")
+        g.PostMessage(shell.h,c.WM_COMMAND,43,0)
+        wait(lambda:g.IsWindowVisible(shell.control(62)) and shell.text(343)=="Стартовый экран")
+        shell.click(343)
+        wait(lambda:"список вкладок" in shell.text(62))
+        shell.close()
+        record("visible startup setting persists",json.loads(current.read_text(encoding="utf-8"))["appearance"]["startup_list"] is True)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+            shell = Browser("--profile=Work")
+        wait(lambda:g.IsWindowVisible(shell.control(64)) and g.IsWindowVisible(shell.control(61)))
+        record("selected startup list is native without runtime children",not psutil.Process(shell.p.pid).children(recursive=True))
+        shell.close()
+        record("startup setting verifies clean close",shell.p.returncode==0)
     finally:
         if h is not None:
             h.Close()

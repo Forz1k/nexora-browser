@@ -12,6 +12,7 @@ import time
 import psutil
 import server
 from native import Browser, c, g, visible, wait
+from menu_v04 import choose as menu
 
 out = pathlib.Path("qa")
 out.mkdir(exist_ok=True)
@@ -73,9 +74,10 @@ def run():
     def snapshot_matches(file, expected):
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
-            urls = data["urls"]
+            tabs = data["tabs"]
+            urls = [t.get("url", "") for t in tabs]
             active = data["active"]
-            return (data["version"] == 2 and urls[active] == expected
+            return (data["version"] == 3 and tabs[active] == {"kind": "web", "url": expected}
                     and len(data["pinned"]) == len(urls)
                     and all(not u or ("?" not in u and "#" not in u) for u in urls))
         except (FileNotFoundError, UnicodeError, KeyError, ValueError, IndexError, TypeError):
@@ -138,11 +140,13 @@ def run():
         test(
             "resize", lambda: g.GetWindowRect(a.h)[2] - g.GetWindowRect(a.h)[0] == 1024
         )
-        a.click(10)
-        a.click(8)
+        menu(a,"Закрепить / открепить")
+        wait(lambda:a.text(10)=="Открепить" and a.text(100).startswith("• "))
+        menu(a,"Приостановить вкладку…")
         test("pin prevents sleep", lambda: "Сон недоступен" in status())
-        a.click(10)
-        g.PostMessage(a.control(8), c.BM_CLICK, 0, 0)
+        menu(a,"Закрепить / открепить")
+        wait(lambda:a.text(10)=="Закрепить" and not a.text(100).startswith("• "))
+        menu(a,"Приостановить вкладку…")
         dlg = wait(lambda: visible(a.p.pid, "#32770"))[0]
         g.PostMessage(g.GetDlgItem(dlg, 1), c.BM_CLICK, 0, 0)
         test("manual suspend", lambda: "Сон" in title())

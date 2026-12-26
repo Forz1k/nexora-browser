@@ -1,0 +1,2 @@
+# Integration sequence
+1. Freeze V03 source 839fb8b6 / tree 0046567b and retain previous fixtures. 2. Bound asynchronous waits, explicitly type the stored session and preserve unknown schemas. 3. Add pure DIP geometry plus finite reusable native controls. 4. Connect settings, task pages and resource diagnostics under the exact same controller. 5. Exercise the instrumented timeout harness separately from release GUI. 6. Compare like-for-like workloads; retain failed attempts. 7. Internal QA can qualify hosted Windows only.

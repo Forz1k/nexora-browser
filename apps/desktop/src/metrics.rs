@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 
 const MIB: u64 = 1024 * 1024;
 static BUSY: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static REPORT: Mutex<Option<String>> = Mutex::new(None);
 
 unsafe fn physical() -> Option<MEMORYSTATUSEX> {
@@ -77,7 +78,11 @@ struct Row {
 }
 unsafe fn read_row(pid: u32) -> Option<Row> {
     // MINIMUM query access; do not enable privileges or open unrelated processes.
-    let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    let p = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        0,
+        pid,
+    );
     if p.is_null() {
         return None;
     }
@@ -88,7 +93,11 @@ unsafe fn read_row(pid: u32) -> Option<Row> {
         FILETIME::default(),
         FILETIME::default(),
     );
-    if GetProcessTimes(h.0, &mut birth, &mut exit, &mut kernel, &mut user) == 0 || ft(exit) != 0 {
+    // lpExitTime is undefined for a living process. A zero-time wait on this
+    // exact handle proves liveness at observation (not a different reused PID).
+    if WaitForSingleObject(h.0, 0) != WAIT_TIMEOUT
+        || GetProcessTimes(h.0, &mut birth, &mut exit, &mut kernel, &mut user) == 0
+    {
         return None;
     }
     let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
@@ -130,6 +139,10 @@ unsafe fn read_row(pid: u32) -> Option<Row> {
     let mut io = IO_COUNTERS::default();
     let io = (GetProcessIoCounters(h.0, &mut io) != 0)
         .then_some((io.ReadTransferCount, io.WriteTransferCount));
+    // Refuse a row if it exited during the several observations.
+    if WaitForSingleObject(h.0, 0) != WAIT_TIMEOUT {
+        return None;
+    }
     Some(Row {
         id: Identity {
             pid,
@@ -146,8 +159,15 @@ struct Sample {
     root: u32,
     rows: BTreeMap<u32, Row>,
     missing: usize,
+    captured_utc: SYSTEMTIME,
 }
-unsafe fn collect() -> Option<Sample> {
+fn cancelled(ticket: Option<u64>) -> bool {
+    ticket.is_some_and(|t| GENERATION.load(Ordering::Acquire) != t)
+}
+unsafe fn collect(ticket: Option<u64>) -> Option<Sample> {
+    if cancelled(ticket) {
+        return None;
+    }
     // A pid from this Toolhelp snapshot must not be a new process created after
     // the snapshot. A reused parent also cannot have been born after its child.
     let mut before = FILETIME::default();
@@ -166,7 +186,12 @@ unsafe fn collect() -> Option<Sample> {
         return None;
     }
     let mut children = BTreeMap::<u32, Vec<u32>>::new();
+    let mut scanned = 0usize;
     loop {
+        scanned += 1;
+        if scanned > 16_384 || cancelled(ticket) {
+            return None;
+        }
         if p.th32ProcessID != p.th32ParentProcessID {
             children
                 .entry(p.th32ParentProcessID)
@@ -188,8 +213,14 @@ unsafe fn collect() -> Option<Sample> {
     let mut seen = BTreeSet::from([root]);
     let mut missing = 0;
     while let Some(parent) = queue.pop_front() {
+        if cancelled(ticket) {
+            return None;
+        }
         let parent_birth = rows.get(&parent).map(|p| p.id.born);
         for &pid in children.get(&parent).into_iter().flatten() {
+            if cancelled(ticket) {
+                return None;
+            }
             if !seen.insert(pid) {
                 continue;
             }
@@ -207,11 +238,14 @@ unsafe fn collect() -> Option<Sample> {
             queue.push_back(pid);
         }
     }
+    let mut captured_utc = SYSTEMTIME::default();
+    GetSystemTime(&mut captured_utc);
     Some(Sample {
         at: Instant::now(),
         root,
         rows,
         missing,
+        captured_utc,
     })
 }
 type NormalizedRates = (f64, Option<(f64, f64)>);
@@ -285,8 +319,9 @@ fn format_sample(a: &Sample, b: &Sample, cpus: u32, sdk: Option<Vec<u32>>) -> St
         .and_then(|r| r.commit)
         .map(|v| format!("{:.1} МиБ", v as f64 / MIB as f64))
         .unwrap_or_else(|| "UNAVAILABLE".into());
-    format!("Дерево NEXORA: {} подтверждено, {} недоступно.\nЧастная резидентная память: {}\nPrivate commit: {} (оболочка: {shell})\nCPU по всем логическим ядрам: {cpu}; I/O чтение/запись (не только диск): {io}.\nПроцессы профиля (SDK, отдельно): {sdk}.\nОбщие и отделённые процессы не распределяются по вкладкам;\nGPU, hard faults и память отдельных вкладок: UNAVAILABLE.",
-        b.rows.len(),b.missing,amount(b,|r|r.resident),amount(b,|r|r.commit))
+    let t = b.captured_utc;
+    format!("Снимок UTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02}.\nДерево NEXORA: {} подтверждено, {} недоступно.\nЧастная резидентная память: {}\nPrivate commit: {} (оболочка: {shell})\nCPU по всем логическим ядрам: {cpu}; I/O чтение/запись (не только диск): {io}.\nПроцессы профиля (SDK, отдельно): {sdk}.\nОбщие и отделённые процессы не распределяются по вкладкам;\nGPU, hard faults и память отдельных вкладок: UNAVAILABLE.",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,b.rows.len(),b.missing,amount(b,|r|r.resident),amount(b,|r|r.commit))
 }
 /// Call only on opening an Inspector, or its visible-only refresh (>=1 s).
 /// The optional SDK PID list was captured on the STA; no COM objects cross threads.
@@ -298,13 +333,34 @@ pub fn request(sdk: Option<Vec<u32>>, ready: impl FnOnce() + Send + 'static) -> 
     {
         return false;
     }
+    let ticket = {
+        let mut report = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+        *report = None;
+        GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    };
     let spawn = std::thread::Builder::new()
         .name("inspector-sample".into())
         .spawn(move || {
+            struct BusyGuard;
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    BUSY.store(false, Ordering::Release);
+                }
+            }
+            let busy = BusyGuard;
             let report = unsafe {
-                collect().and_then(|first| {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let second = collect()?;
+                collect(Some(ticket)).and_then(|first| {
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < until {
+                        if cancelled(Some(ticket)) {
+                            return None;
+                        }
+                        std::thread::sleep(
+                            Duration::from_millis(25)
+                                .min(until.saturating_duration_since(Instant::now())),
+                        );
+                    }
+                    let second = collect(Some(ticket))?;
                     Some(format_sample(
                         &first,
                         &second,
@@ -314,15 +370,32 @@ pub fn request(sdk: Option<Vec<u32>>, ready: impl FnOnce() + Send + 'static) -> 
                 })
             }
             .unwrap_or_else(|| "Данные недоступны (UNAVAILABLE)".into());
-            *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-            BUSY.store(false, Ordering::Release);
-            ready();
+            // Cancellation and publication share the same short lock. No COM
+            // object or OS scan is held under it.
+            {
+                let mut slot = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled(Some(ticket)) {
+                    return;
+                }
+                *slot = Some(report);
+            }
+            drop(busy);
+            if !cancelled(Some(ticket)) {
+                ready();
+            }
         });
     if spawn.is_err() {
         BUSY.store(false, Ordering::Release);
         return false;
     }
     true
+}
+/// Invalidates any outstanding worker and cached result; the worker exits at
+/// the next bounded checkpoint. The UI also checks its own request generation.
+pub fn cancel() {
+    let mut report = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    *report = None;
 }
 pub fn snapshot() -> String {
     REPORT
@@ -348,6 +421,7 @@ mod tests {
             root: pid,
             rows: BTreeMap::from([(pid, row)]),
             missing: 0,
+            captured_utc: SYSTEMTIME::default(),
         }
     }
     #[test]
@@ -372,9 +446,24 @@ mod tests {
         assert!(format_sample(&a, &b, 4, Some(vec![7, 7, 8])).contains("2 заявлено; 1 вне"));
     }
     #[test]
+    fn cancelled_request_never_publishes_or_calls_ready() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(request(None, move || {
+            let _ = tx.send(());
+        }));
+        cancel();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while BUSY.load(Ordering::Acquire) && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!BUSY.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(snapshot(), "Измерение ещё не выполнено");
+    }
+    #[test]
     fn real_host_snapshot_includes_own_birth_identity() {
         unsafe {
-            let s = collect().expect("Toolhelp enumeration failed");
+            let s = collect(None).expect("Toolhelp enumeration failed");
             let r = &s.rows[&GetCurrentProcessId()];
             assert!(r.id.born > 0 && r.commit.is_some_and(|v| v > 0));
             assert!(memory().is_some_and(|(total, avail, _)| total > 0 && avail <= total));

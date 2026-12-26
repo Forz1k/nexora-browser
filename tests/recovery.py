@@ -53,13 +53,9 @@ def run():
             "close during controller creation",
             a.p.poll() is None and a.text(100) == "Nexora first",
         )
-        g.PostMessage(a.control(7), c.BM_CLICK, 0, 0)
-        from native import visible
-
-        dlg = wait(lambda: visible(a.p.pid, "#32770"))[0]
-        result("diagnostic dialog", bool(dlg))
-        g.PostMessage(dlg, c.WM_CLOSE, 0, 0)
-        wait(lambda: not g.IsWindow(dlg))
+        from inspector_v04 import inspector
+        with inspector(a) as report:
+            result("diagnostic panel", "V03 live=" in report)
     finally:
         a.close()
     # Invalid fixed runtime path is scoped to one new child process.

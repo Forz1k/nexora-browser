@@ -1,0 +1,2 @@
+# Work packets
+Desktop: native tokens, pure layout, horizontal/side/compact strips; task pages, safe settings export and manual dry-run. Core: guarded operation deadlines and SDK readback; typed lazy descriptors, validated appearance and budgets, fail-closed read/write. Qualification: real-window controls and synthetic captures; matched local payloads, GPU unavailable if not attributable; exactly one hour of integrated editor/reader only counts with terminal marker. Product gate remains independent of test count.
