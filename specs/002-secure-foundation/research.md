@@ -1,0 +1,4 @@
+- [Microsoft WebView2 security](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security): enforce settings and verify the actual native boundary; JS exceptions are not a delivery oracle.
+- [Environment8](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2environment8): runtime process collection is profile scoped and not per-tab private RAM.
+- [DownloadStarting arguments](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2downloadstartingeventargs): a path may overwrite an existing destination; cancel pending independent qualification of collision/MOTW/reputation behavior.
+- [std::fs::rename](https://doc.rust-lang.org/std/fs/fn.rename.html): same-directory replacement; sharing violations are real failures, not permission to delete the destination. File sync is not an end-to-end power-loss guarantee.

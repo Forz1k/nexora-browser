@@ -1,6 +1,9 @@
 """Run from the repository root on Windows in an interactive test desktop."""
 
 import ctypes
+import argparse
+import platform
+import secrets
 import json
 import os
 import pathlib
@@ -11,12 +14,16 @@ import time
 
 import psutil
 
+import fixture
+from protocol import GIB, MIB, PressureStop, check_pressure, delta_cpu, reserve_bytes, validate_plan, summary
+
 sys.path.insert(0, "tests")
 import server
 from native import Browser, c, g, visible, wait
 
 out = pathlib.Path("qa")
 out.mkdir(exist_ok=True)
+reserve = 3 * GIB
 
 
 class Performance(ctypes.Structure):
@@ -49,60 +56,111 @@ def baseline():
     return {
         "system_commit": info.commit * info.pagesize,
         "free": info.free * info.pagesize,
+        "commit_limit": info.limit * info.pagesize,
+        "available": psutil.virtual_memory().available,
     }
 
 
-def group(pid):
+def guard():
+    current = baseline()
+    check_pressure(current["available"], reserve, current["system_commit"], current["commit_limit"])
+
+
+def group(pid, profile=None):
     root = psutil.Process(pid)
-    return [root] + root.children(recursive=True)
+    items = {p.pid: p for p in [root] + root.children(recursive=True)}
+    # Match the exact temporary user-data-dir, never a partial browser name.
+    # A detached/shared process without this argument may remain unaccounted for.
+    if profile:
+        needle = os.path.normcase(os.path.abspath(profile))
+        for p in psutil.process_iter(["cmdline", "pid"]):
+            try:
+                cmd = p.info["cmdline"] or []
+                if any(os.path.normcase(os.path.abspath(a.split("=", 1)[1])) == needle
+                       for a in cmd if a.lower().startswith("--user-data-dir=")):
+                    items[p.pid] = p
+                    for child in p.children(recursive=True):
+                        items[child.pid] = child
+            except (psutil.Error, OSError, ValueError):
+                continue
+    return list(items.values())
 
 
-def sample(pid):
-    items = group(pid)
-    row = dict(
-        count=len(items),
-        missing=0,
-        private_ws=0,
-        private_bytes=0,
-        read=0,
-        write=0,
-        faults=0,
-        cpu=0,
-        **baseline(),
-    )
+def sample(pid, profile=None):
+    items = group(pid, profile)
+    row = dict(count=len(items), missing=0, identities=[], private_ws=0,
+               private_bytes=0, read=0, write=0, total_page_faults=0, cpu=0,
+               attribution="tree_plus_exact_qa_profile" if profile else "tree_only",
+               coverage="PARTIAL_POSSIBLE_UNATTRIBUTED_SHARED_OR_DETACHED",
+               hard_faults=None, **baseline())
     for p in items:
         try:
+            identity = [p.pid, p.create_time()]
             mem = p.memory_full_info()
             io = p.io_counters()
             cpu = p.cpu_times()
+            if not p.is_running():
+                raise psutil.NoSuchProcess(p.pid)
+            row["identities"].append(identity)
             row["private_ws"] += mem.uss
             row["private_bytes"] += mem.private
             row["read"] += io.read_bytes
             row["write"] += io.write_bytes
-            row["faults"] += mem.num_page_faults
+            row["total_page_faults"] += mem.num_page_faults
             row["cpu"] += cpu.user + cpu.system
-        except psutil.Error:
+        except (psutil.Error, AttributeError):
             row["missing"] += 1
+    row["identities"].sort()
+    if row["missing"]:
+        row["coverage"] = "INCOMPLETE_MISSING_COUNTERS"
     return row
 
 
-def measure(pid, duration=2):
-    settle = float(os.environ.get("NEXORA_SETTLE_SECONDS", "1.5"))
-    time.sleep(settle)
+def checked_wait(check, timeout=20):
+    def poll():
+        guard()
+        return check()
+    return wait(poll, timeout)
+
+
+def guarded_sleep(seconds):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        guard()
+        time.sleep(min(.5, max(0, until-time.monotonic())))
+
+
+def measure(pid, duration=None, profile=None):
+    settle = float(os.environ.get("NEXORA_SETTLE_SECONDS", "5"))
+    duration = float(os.environ.get("NEXORA_STEADY_SECONDS", "15")) if duration is None else duration
+    if settle < 0 or duration < 2:
+        raise ValueError("Invalid sample interval")
+    guarded_sleep(settle)
     begin = time.monotonic()
-    a = sample(pid)
-    time.sleep(duration)
-    b = sample(pid)
-    seconds = time.monotonic() - begin
-    return {
-        "settle": settle,
-        "first": a,
-        "last": b,
-        "seconds": seconds,
-        "cpu_percent": round(
-            100 * (b["cpu"] - a["cpu"]) / seconds / psutil.cpu_count(), 4
-        ),
-    }
+    samples = []
+    while True:
+        guard()
+        elapsed = time.monotonic() - begin
+        samples.append(dict(sample(pid, profile), elapsed=elapsed))
+        if elapsed >= duration:
+            break
+        guarded_sleep(min(2, duration-elapsed))
+    a,b = samples[0],samples[-1]
+    seconds = b["elapsed"]-a["elapsed"]
+    same = all(r["identities"] == a["identities"] and not r["missing"] for r in samples)
+    return {"settle": settle, "first": a, "last": b, "seconds": seconds,
+            "samples": samples, "cpu_percent_of_all_threads": delta_cpu(a,b,seconds,psutil.cpu_count()) if same else None,
+            "private_ws_summary": summary([r["private_ws"] for r in samples if not r["missing"]]),
+            "private_commit_summary": summary([r["private_bytes"] for r in samples if not r["missing"]]),
+            "process_churn": not same}
+
+
+def ready(s, page):
+    return any(p == "/ready"+str(page) for p,_ in s.hits)
+
+
+def ready_count(s):
+    return len({p for p,_ in s.hits if p.startswith("/ready")})
 
 
 def record(file, row):
@@ -111,7 +169,7 @@ def record(file, row):
         row.get("tabs"),
         row.get("run"),
         row.get("result", "OK"),
-        round(row.get("last", {}).get("private_ws", 0) / 1048576, 1),
+        round(row["last"]["private_ws"] / MIB, 1) if "last" in row else None,
         row.get("last", {}).get("missing"),
         flush=True,
     )
@@ -120,40 +178,66 @@ def record(file, row):
 
 
 def native_trials(mode, n, r):
-    s, url = server.start()
+    s, url = fixture.start()
     base = baseline()
-    a = Browser()
+    token = str(secrets.randbits(96))
+    path = pathlib.Path(tempfile.gettempdir()) / ("NexoraQA-" + token)
+    a = None
+    row = {"app": mode, "tabs": n, "run": r, "before": base,
+           "scenario": "native_start" if n == 0 else "sequential_open", "profile": "fresh"}
     try:
+        guard()
+        a = Browser("--qa="+token)
+        row["visible_ms"] = a.ms
         if mode == "Office Lite":
             a.click(6)
             assert a.text(6) == "Office Lite"
         start = time.monotonic()
-        row = {"app": mode, "tabs": n, "run": r, "before": base, "visible_ms": a.ms}
+        row["page_ready_ms"] = []
         for i in range(n):
-            if psutil.virtual_memory().available < 3 * 1024**3:
-                raise RuntimeError("Low memory stop")
+            guard()
+            t = time.monotonic()
             if i:
                 a.click(1)
             a.go(url + "/page" + str(i))
-            wait(lambda i=i: any(p == "/page" + str(i) for p, t in s.hits), 20)
-            wait(
+            checked_wait(lambda i=i: ready(s,i), 20)
+            checked_wait(
                 lambda i=i: (
                     a.text(4) == "Обновить"
                     and a.text(100 + i % 6) == "Nexora page" + str(i)
                 ),
                 20,
             )
+            row["page_ready_ms"].append(round(1000*(time.monotonic()-t),2))
         row["load_ms"] = round((time.monotonic() - start) * 1000, 2)
-        row.update(measure(a.p.pid))
-        row["pages_seen"] = len({p for p, t in s.hits if p.startswith("/page")})
+        row.update(measure(a.p.pid, profile=str(path / "web")))
+        row["pages_ready"] = ready_count(s)
+        row["result"] = "OK_DOM_MARKER" if n else "OK_NATIVE_SHELL"
         record("samples.jsonl", row)
+    except PressureStop:
+        record("samples.jsonl", dict(row, result="ABORTED_RESOURCE_PRESSURE", pages_ready=ready_count(s)))
+        raise
+    except Exception as ex:
+        record("samples.jsonl", dict(row, result="BLOCKED_"+type(ex).__name__, pages_ready=ready_count(s)))
+        raise
     finally:
-        a.close()
-        s.shutdown()
+        try:
+            if a: a.close()
+        finally:
+            s.shutdown()
+            s.server_close()
 
 
 def comparison(app, bin, n, r):
-    s, url = server.start()
+    guard()
+    # Do not risk forwarding URLs to an existing personal browser instance.
+    # Require an isolated authorized test desktop with no same-named browser.
+    for proc in psutil.process_iter(["name"]):
+        if (proc.info["name"] or "").lower() == bin.name.lower():
+            record("samples.jsonl", {"app":app,"tabs":n,"run":r,
+                    "result":"BLOCKED_EXISTING_BROWSER"})
+            raise RuntimeError("Existing comparison browser; use isolated desktop")
+    s, url = fixture.start()
     profile = tempfile.TemporaryDirectory(
         prefix="NexoraCompare-", ignore_cleanup_errors=True
     )
@@ -166,7 +250,7 @@ def comparison(app, bin, n, r):
         "--new-window",
     ]
     args.extend(url + "/page" + str(i) for i in range(n))
-    row = {"app": app, "tabs": n, "run": r, "before": baseline()}
+    row = {"app": app, "tabs": n, "run": r, "before": baseline(), "scenario": "batch_restore", "profile": "fresh"}
     started = time.monotonic()
     launcher = subprocess.Popen(
         args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -182,6 +266,8 @@ def comparison(app, bin, n, r):
                     if p.create_time() < time.time() - (time.monotonic() - started) - 1:
                         continue
                     cmd = p.cmdline()
+                    if os.path.normcase(os.path.abspath(p.exe())) != os.path.normcase(str(bin)):
+                        continue
                     if (
                         args[1] in cmd
                         and not any(i.startswith("--type=") for i in cmd)
@@ -191,19 +277,33 @@ def comparison(app, bin, n, r):
                 except psutil.Error:
                     pass
 
-        root = wait(find, 16)
+        root = checked_wait(find, 16)
         launcher.poll()
         row["visible_ms"] = round(1000 * (time.monotonic() - started), 1)
-        wait(lambda: len({p for p, t in s.hits if p.startswith("/page")}) == n, 20)
+        checked_wait(lambda: ready_count(s) == n, 40)
         row["load_ms"] = round((time.monotonic() - started) * 1000, 1)
-        row.update(measure(root.pid))
-        row["pages_seen"] = len({p for p, t in s.hits if p.startswith("/page")})
+        row.update(measure(root.pid, profile=profile.name))
+        row["pages_ready"] = ready_count(s)
+        row["result"] = "OK_DOM_MARKER"
         record("samples.jsonl", row)
+    except PressureStop:
+        record("samples.jsonl", dict(row, result="ABORTED_RESOURCE_PRESSURE", pages_ready=ready_count(s)))
+        raise
     except (TimeoutError, psutil.Error) as ex:
-        record("samples.jsonl", dict(**row, result="BLOCKED " + type(ex).__name__))
+        record("samples.jsonl", dict(row, result="BLOCKED_" + type(ex).__name__, pages_ready=ready_count(s)))
         raise
     finally:
         if root and root.is_running():
+            # Recheck profile ownership and identity before posting close.
+            try:
+                ownership = args[1] in root.cmdline() and root.is_running()
+            except psutil.Error:
+                ownership = False
+            if not ownership:
+                profile._finalizer.detach()
+                s.shutdown()
+                s.server_close()
+                raise RuntimeError("Profile ownership no longer verified")
             for h in visible(root.pid, "Chrome_WidgetWin_1"):
                 g.PostMessage(h, c.WM_CLOSE, 0, 0)
             try:
@@ -216,20 +316,26 @@ def comparison(app, bin, n, r):
                 profile._finalizer.detach()
                 raise
         s.shutdown()
-        profile.cleanup()
+        s.server_close()
+        if root is None:
+            # Unverified owner: leave temporary directory; never close another browser.
+            profile._finalizer.detach()
+        else:
+            profile.cleanup()
 
 
 def soak(minutes):
     s, url = server.start()
     a = Browser()
+    start = time.monotonic()
     try:
         a.click(6)
         a.go(url + "/dynamic")
-        wait(lambda: a.text(100) == "Nexora dynamic", 20)
+        checked_wait(lambda: a.text(100) == "Nexora dynamic", 20)
         g.ShowWindow(a.h, c.SW_MINIMIZE)
         start = time.monotonic()
         for i in range(minutes + 1):
-            time.sleep(max(0, start + i * 60 - time.monotonic()))
+            guarded_sleep(max(0, start + i * 60 - time.monotonic()))
             record(
                 "soak.jsonl",
                 {
@@ -240,35 +346,55 @@ def soak(minutes):
                     "elapsed": time.monotonic() - start,
                 },
             )
-            if psutil.virtual_memory().available < 3 * 1024**3:
-                break
+        record("soak.jsonl", {"app":"Office Lite", "tabs":1, "result":"COMPLETE_SAMPLING_ONLY", "elapsed":time.monotonic()-start})
+    except PressureStop:
+        record("soak.jsonl", {"app":"Office Lite","tabs":1,"result":"ABORTED_RESOURCE_PRESSURE","elapsed":time.monotonic()-start})
+        raise
     finally:
         a.close()
         s.shutdown()
+        s.server_close()
 
 
 if __name__ == "__main__":
-    task = sys.argv[1]
-    if task == "soak":
-        soak(int(sys.argv[2]))
+    cli = argparse.ArgumentParser(description="Authorized isolated Windows benchmark")
+    cli.add_argument("task", choices=["Balanced","Office Lite","opera","edge","chrome","yandex","soak"])
+    cli.add_argument("repeats", type=int, help="Short repeats; minutes for soak")
+    cli.add_argument("tabs", nargs="*",type=int)
+    cli.add_argument("--low-end", action="store_true")
+    cli.add_argument("--binary", type=pathlib.Path, help="Explicit installed browser executable for peer batch test")
+    args = cli.parse_args()
+    if args.repeats < 1:
+        cli.error("At least one repeat/minute required")
+    idle = psutil.virtual_memory()
+    reserve = reserve_bytes(idle.total, idle.available, args.low_end)
+    session = {"app":args.task,"result":"PLAN","ram_bytes":idle.total,
+               "idle_available":idle.available,"reserve":reserve,"os":platform.version(),
+               "logical_processors":psutil.cpu_count(),"low_end":args.low_end,
+               "requested_counts":args.tabs,"repeats_or_minutes":args.repeats,
+               "comparison_note":"Different sequential and batch scenarios are not directly comparable."}
+    record("plan.jsonl",session)
+    if args.task == "soak":
+        validate_plan(idle.total,[1],args.low_end)
+        guard()
+        soak(args.repeats)
     else:
-        for i in range(int(os.environ.get("FIRST_RUN", "0")), int(sys.argv[2])):
-            for n in map(int, sys.argv[3:]):
-                if task == "opera":
-                    comparison(
-                        "Opera GX",
-                        pathlib.Path(os.environ["LOCALAPPDATA"])
-                        / "Programs/Opera GX/opera.exe",
-                        n,
-                        i,
-                    )
-                elif task == "edge":
-                    comparison(
-                        "Edge",
-                        pathlib.Path(os.environ["ProgramFiles(x86)"])
-                        / "Microsoft/Edge/Application/msedge.exe",
-                        n,
-                        i,
-                    )
+        validate_plan(idle.total,args.tabs,args.low_end)
+        if args.task in ("opera","edge","chrome","yandex"):
+            if 0 in args.tabs: cli.error("Peer batch tests require at least one URL")
+            default = {
+                "opera": pathlib.Path(os.environ["LOCALAPPDATA"])/"Programs/Opera GX/opera.exe",
+                "edge": pathlib.Path(os.environ.get("ProgramFiles(x86)","C:/Program Files (x86)"))/"Microsoft/Edge/Application/msedge.exe",
+                "chrome": pathlib.Path(os.environ.get("ProgramFiles","C:/Program Files"))/"Google/Chrome/Application/chrome.exe",
+                "yandex": pathlib.Path(os.environ["LOCALAPPDATA"])/"Yandex/YandexBrowser/Application/browser.exe",
+            }[args.task]
+            binary = (args.binary or default).resolve()
+            if not binary.is_file():
+                record("samples.jsonl", {"app":args.task,"result":"BLOCKED_EXECUTABLE_MISSING"})
+                raise SystemExit(2)
+        for i in range(int(os.environ.get("FIRST_RUN", "0")),args.repeats):
+            for n in args.tabs:
+                if args.task in ("opera","edge","chrome","yandex"):
+                    comparison(args.task,binary,n,i)
                 else:
-                    native_trials(task, n, i)
+                    native_trials(args.task,n,i)

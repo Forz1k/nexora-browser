@@ -49,3 +49,18 @@ The COM event handlers queue small owned events and post a wake message. The out
 Balanced uses the normal memory target. Office Lite requests LOW for hidden, unpinned controllers. System pressure also triggers hints below 512 MiB available and clears above 1024 MiB after a 30 second cooldown. A 15 second timer skips pressure sampling while minimized. The process monitor runs on demand. No forced working-set trimming, pagefile changes or global cache manipulation.
 
 An office target of 768–1024 MiB and one or two warm background pages is provisional. The current policy favors user state and does not guarantee either limit. A future adapter needs reliable app-state protection, a measured profile budget, an asynchronous storage worker and explicit capability discovery before automated eviction.
+
+## 0.2 (supersedes the 0.1 persistence description above)
+The UI creates a sanitized metadata snapshot; a single worker serializes, syncs and
+renames it. Its mutex guards a latest-only pending slot, never disk or COM. It
+keeps the profile lock while finishing, even on a missed shutdown deadline.
+JSON v2 stores safe locations, order, selected slot, pins, preferences, and bounded
+URL lists. A last-known-good sibling can recover a truncated primary. Unsupported
+schemas are opened without overwriting them. Acknowledged rename is not a
+power-loss guarantee. Policy checks do not claim isolation from hostile code
+already acting as the same Windows account.
+Controller callbacks carry (tab, environment epoch, view epoch); source/title
+also capture the current navigation generation in the callback STA. SourceChanged
+does not itself expose a navigation ID. Same-document and redirect ordering still
+depend on WebView2's event semantics. Explicit sleep rechecks the selected view and
+audio after the modal loop, rejects pending state changes, and never enables auto-discard.

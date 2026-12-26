@@ -1,6 +1,6 @@
 //! Platform-independent navigation, lifecycle and storage policy.
-use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+mod storage;
+pub use storage::{safe_entry, Session, Writer};
 use url::Url;
 
 pub const MAX_TABS: usize = 100;
@@ -9,18 +9,29 @@ pub fn checked(value: &str) -> Option<Url> {
         || value.contains(['\\', '\0'])
         || value
             .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            .any(|c| c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
     {
         return None;
     }
     let u = Url::parse(value).ok()?;
-    (matches!(u.scheme(), "http" | "https")
+    (u.as_str().len() <= 8192
+        && matches!(u.scheme(), "http" | "https")
         && u.host().is_some()
         && u.username().is_empty()
         && u.password().is_none())
     .then_some(u)
 }
+pub fn frame_allowed(raw: &str) -> bool {
+    matches!(raw, "about:blank" | "about:srcdoc")
+        || checked(raw).is_some()
+        || raw
+            .strip_prefix("blob:")
+            .is_some_and(|s| checked(s).is_some())
+}
 pub fn address(raw: &str) -> Option<String> {
+    address_with(raw, 0)
+}
+pub fn address_with(raw: &str, provider: u8) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 4096 || s.contains('\\') || s.chars().any(char::is_control) {
         return None;
@@ -45,7 +56,15 @@ pub fn address(raw: &str) -> Option<String> {
         if s.contains('@') || s.starts_with('/') {
             return None;
         }
-        Url::parse_with_params("https://www.google.com/search", &[("q", s)]).ok()?
+        Url::parse_with_params(
+            match provider {
+                1 => "https://duckduckgo.com/",
+                2 => "https://www.bing.com/search",
+                _ => "https://www.google.com/search",
+            },
+            &[("q", s)],
+        )
+        .ok()?
     };
     checked(url.as_str()).map(Into::into)
 }
@@ -117,6 +136,7 @@ impl Lifecycle {
             return false;
         }
         self.pending = false;
+        let ok = ok && !(self.protection.sound || self.protection.busy || self.protection.pinned);
         if ok {
             self.transition(State::Suspended)
         }
@@ -142,48 +162,6 @@ impl Pressure {
         }
     }
 }
-#[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Session {
-    pub urls: Vec<String>,
-    pub office: bool,
-}
-impl Session {
-    pub fn read(file: &Path) -> Self {
-        if !fs::metadata(file).is_ok_and(|m| m.len() <= 1024 * 1024) {
-            return Self::default();
-        }
-        let Ok(mut s) = serde_json::from_slice::<Self>(&fs::read(file).unwrap_or_default()) else {
-            return Self::default();
-        };
-        s.urls = s
-            .urls
-            .iter()
-            .filter_map(|u| location(u))
-            .take(MAX_TABS - 1)
-            .collect();
-        s
-    }
-    pub fn save(&self, file: &Path) -> io::Result<()> {
-        use io::Write;
-        let clean = Self {
-            urls: self
-                .urls
-                .iter()
-                .filter_map(|u| location(u))
-                .take(MAX_TABS - 1)
-                .collect(),
-            office: self.office,
-        };
-        let tmp = file.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec(&clean)?)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(tmp, file)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +238,66 @@ mod tests {
         assert_eq!(l.state, State::Suspended)
     }
     #[test]
+    fn seeded_interleavings() {
+        for seed in 1u64..=1024 {
+            let mut rng = seed;
+            let mut l = Lifecycle::default();
+            l.transition(State::Background);
+            let mut tickets = Vec::new();
+            for _ in 0..96 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                match (rng >> 48) % 7 {
+                    0 => l.transition(State::Active),
+                    1 => l.transition(State::Background),
+                    2 => l.transition(State::Loading),
+                    3 => {
+                        if let Some(t) = l.request_sleep() {
+                            tickets.push(t)
+                        }
+                    }
+                    4 if !tickets.is_empty() => {
+                        let t = tickets[(rng as usize) % tickets.len()];
+                        let expected = l.pending
+                            && l.generation == t
+                            && l.state == State::Background
+                            && !l.protection.sound
+                            && !l.protection.busy
+                            && !l.protection.pinned;
+                        assert_eq!(l.finish_sleep(t, true), expected);
+                    }
+                    5 => l.protection.sound = !l.protection.sound,
+                    _ => l.transition(State::Failed),
+                }
+            }
+        }
+    }
+    #[test]
+    fn protected_completion_and_frames() {
+        let mut l = Lifecycle::default();
+        l.transition(State::Background);
+        let t = l.request_sleep().unwrap();
+        l.protection.sound = true;
+        assert!(!l.finish_sleep(t, true));
+        assert_eq!(l.state, State::Background);
+        assert!(!l.pending);
+        for v in [
+            "file:///tmp/x",
+            "data:text/plain,x",
+            "blob:file:///x",
+            "custom:open",
+        ] {
+            assert!(!frame_allowed(v));
+        }
+        for v in [
+            "about:blank",
+            "about:srcdoc",
+            "https://example.org/",
+            "blob:https://example.org/a",
+        ] {
+            assert!(frame_allowed(v));
+        }
+    }
+    #[test]
     fn pressure_hysteresis() {
         let mut p = Pressure::default();
         p.update(450, 0);
@@ -269,27 +307,5 @@ mod tests {
         assert!(p.low);
         p.update(1500, 41);
         assert!(!p.low)
-    }
-    #[test]
-    fn recover_snapshot_and_ignore_partial_write() {
-        let d = std::env::temp_dir().join(format!("nexora-test-{}", std::process::id()));
-        fs::create_dir_all(&d).unwrap();
-        let f = d.join("session.json");
-        fs::write(&f, "{").unwrap();
-        assert_eq!(Session::read(&f), Session::default());
-        let s = Session {
-            urls: vec![
-                "https://example.com/doc?token=test#private".into(),
-                "data:x".into(),
-            ],
-            office: true,
-        };
-        s.save(&f).unwrap();
-        fs::write(f.with_extension("tmp"), "half").unwrap();
-        assert_eq!(Session::read(&f).urls, ["https://example.com/doc"]);
-        Session::default().save(&f).unwrap();
-        assert_eq!(Session::read(&f), Session::default());
-        fs::remove_file(f).unwrap();
-        fs::remove_dir(d).unwrap()
     }
 }

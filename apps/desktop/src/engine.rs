@@ -1,5 +1,5 @@
 //! COM objects never leave the UI apartment. Callbacks post owned events.
-use crate::{emit, Event};
+use crate::{emit, Event, Key};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
@@ -11,6 +11,8 @@ pub type Controller = ICoreWebView2Controller;
 pub struct View {
     pub ctrl: Controller,
     pub web: ICoreWebView2,
+    requested_low: std::cell::Cell<bool>,
+    audio_observed: bool,
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -19,8 +21,15 @@ impl Drop for View {
         }
     }
 }
-pub unsafe fn start(hwnd: HWND, path: &str) -> Result<()> {
+pub unsafe fn start(hwnd: HWND, path: &str, epoch: u64) -> Result<()> {
     let expected = std::path::PathBuf::from(path);
+    for p in expected.ancestors() {
+        match browser_core::safe_entry(p) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(windows::Win32::Foundation::E_ACCESSDENIED.into()),
+        }
+    }
     std::fs::create_dir_all(&expected).map_err(|_| windows::Win32::Foundation::E_ACCESSDENIED)?;
     CreateCoreWebView2EnvironmentWithOptions(
         PCWSTR::null(),
@@ -38,14 +47,23 @@ pub unsafe fn start(hwnd: HWND, path: &str) -> Result<()> {
                     return false;
                 }
                 let actual = std::path::PathBuf::from(take_pwstr(actual));
+                if expected
+                    .ancestors()
+                    .any(|p| browser_core::safe_entry(p).is_err())
+                    || actual
+                        .ancestors()
+                        .any(|p| browser_core::safe_entry(p).is_err())
+                {
+                    return false;
+                }
                 matches!((expected.canonicalize(), actual.canonicalize()), (Ok(a), Ok(b)) if a == b)
             });
-            emit(hwnd.0, Event::Environment(verified));
+            emit(hwnd.0, Event::Environment(epoch, verified));
             Ok(())
         })),
     )
 }
-pub unsafe fn create(hwnd: HWND, env: &Environment, id: u64) -> Result<()> {
+pub unsafe fn create(hwnd: HWND, env: &Environment, id: Key) -> Result<()> {
     env.CreateCoreWebView2Controller(
         hwnd,
         &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, ctrl| {
@@ -55,7 +73,7 @@ pub unsafe fn create(hwnd: HWND, env: &Environment, id: u64) -> Result<()> {
     )
 }
 
-pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
+pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
     let web = ctrl.CoreWebView2()?;
     let settings = web.Settings()?;
     settings.SetIsWebMessageEnabled(false)?;
@@ -78,6 +96,33 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
     let privacy = settings.cast::<ICoreWebView2Settings4>()?;
     privacy.SetIsPasswordAutosaveEnabled(false)?;
     privacy.SetIsGeneralAutofillEnabled(false)?;
+    // Refuse to attach when required settings were overridden by policy.
+    let mut enabled = BOOL(1);
+    ctrl.cast::<ICoreWebView2Controller4>()?
+        .AllowExternalDrop(&mut enabled)?;
+    if enabled.as_bool() {
+        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+    }
+    macro_rules! deny_enabled {
+        ($get:expr) => {{
+            let mut b = BOOL(1);
+            $get(&mut b)?;
+            if b.as_bool() {
+                return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+            }
+        }};
+    }
+    deny_enabled!(|p| settings.AreDevToolsEnabled(p));
+    deny_enabled!(|p| settings.AreDefaultContextMenusEnabled(p));
+    deny_enabled!(|p| settings.AreDefaultScriptDialogsEnabled(p));
+    deny_enabled!(|p| privacy.IsPasswordAutosaveEnabled(p));
+    deny_enabled!(|p| privacy.IsGeneralAutofillEnabled(p));
+    deny_enabled!(|p| settings
+        .cast::<ICoreWebView2Settings3>()?
+        .AreBrowserAcceleratorKeysEnabled(p));
+    let generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let nav_start = generation.clone();
+    let nav_source = generation.clone();
     let mut token = 0;
     web.cast::<ICoreWebView2_27>()?.add_ScreenCaptureStarting(
         &ScreenCaptureStartingEventHandler::create(Box::new(move |_, a| {
@@ -100,6 +145,7 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
                 } else {
                     let mut n = 0;
                     a.NavigationId(&mut n)?;
+                    nav_start.set(nav_start.get().max(n));
                     emit(hwnd.0, Event::Started(id, n))
                 }
             }
@@ -107,6 +153,42 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
         })),
         &mut token,
     )?;
+    web.add_FrameNavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let mut p = PWSTR::null();
+                a.Uri(&mut p)?;
+                if !browser_core::frame_allowed(&take_pwstr(p)) {
+                    a.SetCancel(true)?;
+                    emit(
+                        hwnd.0,
+                        Event::Notice(id, "Схема вложенной страницы запрещена"),
+                    );
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    let audio_observed = web
+        .cast::<ICoreWebView2_8>()
+        .and_then(|v| {
+            v.add_IsDocumentPlayingAudioChanged(
+                &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                    let audio = sender
+                        .and_then(|s| s.cast::<ICoreWebView2_8>().ok())
+                        .and_then(|v| {
+                            let mut b = BOOL(0);
+                            v.IsDocumentPlayingAudio(&mut b).ok().map(|_| b.as_bool())
+                        })
+                        .unwrap_or(true);
+                    emit(hwnd.0, Event::Sound(id, audio));
+                    Ok(())
+                })),
+                &mut token,
+            )
+        })
+        .is_ok();
     web.add_NavigationCompleted(
         &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
@@ -127,7 +209,7 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
                 s.Source(&mut uri)?;
                 let url = take_pwstr(uri);
                 if let Some(u) = browser_core::checked(&url) {
-                    emit(hwnd.0, Event::Source(id, u.into()))
+                    emit(hwnd.0, Event::Source(id, nav_source.get(), u.into()))
                 }
             }
             Ok(())
@@ -143,11 +225,11 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
                     .chars()
                     .filter(|c| {
                         !c.is_control()
-                            && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                            && !matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
                     })
                     .take(96)
                     .collect();
-                emit(hwnd.0, Event::Title(id, t))
+                emit(hwnd.0, Event::Title(id,generation.get(),t))
             }
             Ok(())
         })),
@@ -195,6 +277,9 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
         &PermissionRequestedEventHandler::create(Box::new(move |_, a| {
             if let Some(a) = a {
                 a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                if let Ok(v) = a.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    v.SetSavesInProfile(false)?;
+                }
                 emit(
                     hwnd.0,
                     Event::Notice(id, "Доступ к устройству или данным запрещён"),
@@ -259,7 +344,7 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
                         GetKeyState(16) < 0,
                     ) {
                         a.SetHandled(true)?;
-                        emit(hwnd.0, Event::Command(cmd))
+                        emit(hwnd.0, Event::Accelerator(id, cmd))
                     }
                 }
             }
@@ -267,30 +352,68 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
         })),
         &mut token,
     )?;
-    Ok(View { ctrl, web })
+    Ok(View {
+        ctrl,
+        web,
+        requested_low: std::cell::Cell::new(false),
+        audio_observed,
+    })
 }
 impl View {
     pub unsafe fn show(&self, show: bool, low: bool) -> Result<()> {
+        self.requested_low.set(!show && low);
         if show {
-            self.web.cast::<ICoreWebView2_3>()?.Resume()?
+            if let Ok(s) = self.web.cast::<ICoreWebView2_3>() {
+                s.Resume()?;
+            }
         }
         self.ctrl.SetIsVisible(show)?;
-        self.web
-            .cast::<ICoreWebView2_19>()?
-            .SetMemoryUsageTargetLevel(if !show && low {
+        if let Ok(mem) = self.web.cast::<ICoreWebView2_19>() {
+            mem.SetMemoryUsageTargetLevel(if !show && low {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
             } else {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
             })
+        } else if low {
+            Err(windows::Win32::Foundation::E_NOINTERFACE.into())
+        } else {
+            Ok(())
+        }
+    }
+    pub unsafe fn hint_status(&self) -> String {
+        let wanted = if self.requested_low.get() {
+            "LOW"
+        } else {
+            "NORMAL"
+        };
+        let actual = self
+            .web
+            .cast::<ICoreWebView2_19>()
+            .and_then(|m| {
+                let mut level = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL::default();
+                m.MemoryUsageTargetLevel(&mut level)?;
+                Ok(if level == COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW {
+                    "LOW"
+                } else if level == COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL {
+                    "NORMAL"
+                } else {
+                    "OTHER"
+                })
+            })
+            .unwrap_or("UNAVAILABLE");
+        format!("Запрошено: {wanted}; Runtime сообщает: {actual}. Это цель, не фактическая RAM.")
     }
     pub unsafe fn audio(&self) -> Result<bool> {
+        if !self.audio_observed {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        }
         let mut b = BOOL(0);
         self.web
             .cast::<ICoreWebView2_8>()?
             .IsDocumentPlayingAudio(&mut b)?;
         Ok(b.as_bool())
     }
-    pub unsafe fn sleep(&self, hwnd: HWND, id: u64, ticket: u64) -> Result<()> {
+    pub unsafe fn sleep(&self, hwnd: HWND, id: Key, ticket: u64) -> Result<()> {
         self.web
             .cast::<ICoreWebView2_3>()?
             .TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
@@ -300,4 +423,11 @@ impl View {
                 },
             )))
     }
+}
+
+pub unsafe fn process_count(env: &Environment) -> Result<u32> {
+    let set = env.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()?;
+    let mut n = 0;
+    set.Count(&mut n)?;
+    Ok(n)
 }

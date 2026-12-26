@@ -32,3 +32,23 @@ Only on a sufficiently large, isolated machine, try `python benchmarks/run.py "O
 - Use at least five short repeats, median and min–max. Record missing results and build identifiers. Compare Opera GX 30% savings only after representative workloads, equal background policies, equivalent steady state, repeated order randomization and testing on physical office hardware.
 
 Hypotheses for private resident memory are 60 MiB for native shell, 150 MiB across start processes, 500 MiB for one light page, 1 GiB for five, 1.5–1.8 GiB for mostly unloaded 20–30 tabs. Idle shell CPU target is under 1% of total machine capacity. These are engineering goals.
+
+## V0.2 revised evidence contract
+
+`python -m unittest discover -s benchmarks -p test_protocol.py -v` checks the platform-independent pressure guard, process-churn accounting, sample statistics and loopback fixture contract. These tests are not Windows GUI/performance evidence.
+
+On an isolated, authorized test desktop use the explicit low-end mode:
+
+```powershell
+python benchmarks/run.py Balanced 5 0 1 3 5 --low-end
+python benchmarks/run.py "Office Lite" 5 0 1 3 5 --low-end
+python benchmarks/run.py "Office Lite" 5 10 --low-end
+```
+
+The ascending tab plan is limited to 10 on low-end hosts, even if a test machine has more RAM. An adaptive reserve is the greater of 768 MiB, 20% of physical RAM, and 25% of observed idle available RAM. A second stop threshold preserves 512 MiB of system commit headroom. The legacy large-host reserve remains 3 GiB. Guard checks occur before launch, while waiting for the synthetic DOM marker, and throughout steady-state sampling; an interruption records ABORTED_RESOURCE_PRESSURE rather than a passing run. This is not a paging or latency guarantee: stop manually if input is sluggish, paging persists, or the machine is used for work. Native short trials measure a fresh shell or sequential open; the peer launch with URL arguments is separately labelled batch restore. **Do not compare the two as equivalent load latency.** A loopback-only DOMContentLoaded marker is required from both engines; it is not first paint, frame timing, or a full interactive site check. The native harness additionally checks the native title/completion control; changing that control requires updating the harness. A fresh profile is not cold OS disk cache. Alternate application order manually across runs and save separate raw output sets.
+
+The default settle period is now 5 seconds and the steady window is 15 seconds (configurable via NEXORA_SETTLE_SECONDS and NEXORA_STEADY_SECONDS). Samples every ~2 seconds store private resident estimate/USS, private commit, I/O and total faults, system available/commit, per-process PID and creation time, observed coverage, and CPU time across the attributable tree. Explicit profile paths are used only for process matching and are not written to logs. CPU deltas are null if process identities churn or counters are missing. Shared or detached processes without the profile argument may remain unaccounted for; the script never asserts a complete Runtime-wide total. Hard fault and per-tab resource values remain unavailable. Medians and nearest-rank p95 include N, with small-N p95 flagged. The guard does not change policy, pagefile, services or browser settings. Longer soak remains separate; COMPLETE_SAMPLING_ONLY is not full functional acceptance.
+
+Comparison paths support Chrome/Yandex as well as Opera/Edge, with explicit `--binary` for the installed, trusted executable. If a browser of the same executable name is already running, the benchmark stops: it must never forward synthetic URLs to a personal session or close another process. No external accounts, sites or profiles are used. Exact browser path, newly created process and test profile are required before closing a test window. If ownership is unverified, the test stops and leaves the temporary profile alone. Comparison measurements and low-end validation remain NOT_RUN until Windows tests produce raw results.
+
+For physical low-end testing, run the read-only collector only with authorization; it records visible/available RAM at collection, OS build/revision, system disk bus/size, media type only with a matched disk, GPU and Runtime/DPI. No serials, system user, network identifiers, product keys or document scans are exported.

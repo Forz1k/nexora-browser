@@ -70,6 +70,17 @@ def local_tls():
 
 
 def run():
+    def snapshot_matches(file, expected):
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+            urls = data["urls"]
+            active = data["active"]
+            return (data["version"] == 2 and urls[active] == expected
+                    and len(data["pinned"]) == len(urls)
+                    and all(not u or ("?" not in u and "#" not in u) for u in urls))
+        except (FileNotFoundError, UnicodeError, KeyError, ValueError, IndexError, TypeError):
+            return False
+
     s, url = server.start()
     tls, secure = local_tls()
     a = Browser()
@@ -197,8 +208,7 @@ def run():
         test(
             "snapshot excludes query",
             lambda: (
-                (p / "session.json").exists()
-                and json.loads((p / "session.json").read_text())["urls"] == [expected]
+                snapshot_matches(p / "session.json", expected)
             ),
         )
         a.p.kill()
@@ -208,10 +218,10 @@ def run():
         time.sleep(0.4)
         test(
             "lazy shell crash recovery",
-            lambda: expected in a.text(101) and not psutil.Process(a.p.pid).children(),
+            lambda: not psutil.Process(a.p.pid).children() and expected in a.text(100),
         )
-        a.click(101)
-        wait(lambda: a.text(101) == "Nexora restart", 25)
+        a.click(100)
+        wait(lambda: a.text(100) == "Nexora restart", 25)
         test("restore on selection", lambda: a.text(14) == expected)
     finally:
         a.close()

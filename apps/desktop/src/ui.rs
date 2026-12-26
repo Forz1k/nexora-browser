@@ -3,13 +3,59 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
 };
-const BG: u32 = 0x17100e;
-const SURFACE: u32 = 0x241a17;
-const PANEL: u32 = 0x322420;
-const TEXT: u32 = 0xebe7e5;
-const DIM: u32 = 0xbeada7;
-const VIOLET: u32 = 0xf88c81;
-const LINE: u32 = 0x453531;
+thread_local! {static LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub fn set_light(v: bool) {
+    LIGHT.set(v);
+}
+fn bg() -> u32 {
+    if LIGHT.get() {
+        0xfaf8f6
+    } else {
+        0x17100e
+    }
+}
+fn surface() -> u32 {
+    if LIGHT.get() {
+        0xfffdfb
+    } else {
+        0x241a17
+    }
+}
+fn panel() -> u32 {
+    if LIGHT.get() {
+        0xf1e8e4
+    } else {
+        0x322420
+    }
+}
+fn ink_color() -> u32 {
+    if LIGHT.get() {
+        0x2d201e
+    } else {
+        0xebe7e5
+    }
+}
+fn dim() -> u32 {
+    if LIGHT.get() {
+        0x57443f
+    } else {
+        0xbeada7
+    }
+}
+fn violet() -> u32 {
+    if LIGHT.get() {
+        0xa63d63
+    } else {
+        0xf88c81
+    }
+}
+fn rule_color() -> u32 {
+    if LIGHT.get() {
+        0xc9bab4
+    } else {
+        0x453531
+    }
+}
 pub const TOP: i32 = 102;
 pub const TABS: usize = 6;
 pub const TAB: usize = 100;
@@ -33,6 +79,18 @@ pub const STOP: usize = 16;
 pub const SUBMIT: usize = 17;
 pub const REFRESH: usize = 18;
 pub const FOCUS: usize = 19;
+pub const MENU: usize = 20;
+pub const REOPEN: usize = 21;
+pub const MARK: usize = 22;
+pub const BOOKMARKS: usize = 23;
+pub const HISTORY: usize = 24;
+pub const CLEAR: usize = 25;
+pub const ENGINE: usize = 26;
+pub const PROFILE: usize = 27;
+pub const THEME: usize = 28;
+pub const ALL_TABS: usize = 29;
+pub const CLEAR_MARKS: usize = 30;
+
 #[derive(Default)]
 pub struct Paint {
     pub start: bool,
@@ -130,7 +188,7 @@ unsafe fn mark(dc: HDC, x: i32, y: i32, a: i32) {
     line(
         dc,
         &[(x - a, y + a), (x - a, y - a), (x + a, y + a)],
-        VIOLET,
+        violet(),
         (a / 2).max(2),
     );
     line(
@@ -150,22 +208,26 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
     let (active, office, loading) = DISPLAY.with_borrow(|p| (p.active, p.office, p.loading));
     let selected = id == TAB + active || id == CLOSE + active;
     let c = if selected || id == START || d.itemState & ODS_SELECTED != 0 {
-        PANEL
+        panel()
     } else if id == MODE && office {
         0x543a32
     } else {
-        SURFACE
+        surface()
     };
-    fill(dc, r, if id == START { BG } else { SURFACE });
+    fill(dc, r, if id == START { bg() } else { surface() });
     round(dc, r, c, s(12));
     if d.itemState & ODS_FOCUS != 0 || selected && id < CLOSE {
         fill(
             dc,
             area(s(6), r.bottom - s(3), r.right - s(12), s(2)),
-            VIOLET,
+            violet(),
         )
     }
-    let ink = if selected || id == GO { TEXT } else { DIM };
+    let ink = if selected || id == GO {
+        ink_color()
+    } else {
+        dim()
+    };
     let path = |pts: &[(i32, i32)]| {
         let pp: Vec<_> = pts.iter().map(|(a, b)| (x + s(*a), y + s(*b))).collect();
         line(dc, &pp, ink, s(2))
@@ -210,7 +272,7 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         }
         START => {
             let t = s(22);
-            let p = CreatePen(PS_SOLID, s(2), DIM);
+            let p = CreatePen(PS_SOLID, s(2), dim());
             let old = SelectObject(dc, p);
             let b = SelectObject(dc, GetStockObject(NULL_BRUSH));
             Ellipse(dc, t, y - s(8), t + s(14), y + s(6));
@@ -220,22 +282,13 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
             line(
                 dc,
                 &[(t + s(12), y + s(4)), (t + s(18), y + s(10))],
-                DIM,
+                dim(),
                 s(2),
             );
             r.left = s(56);
             r.right -= s(20);
-            draw(
-                h,
-                dc,
-                "Поиск в Google или адрес сайта",
-                r,
-                16,
-                400,
-                DIM,
-                DT_LEFT,
-            );
-            draw(h, dc, "Ctrl + L", r, 13, 600, VIOLET, DT_RIGHT);
+            draw(h, dc, "Поиск или адрес сайта", r, 16, 400, dim(), DT_LEFT);
+            draw(h, dc, "Ctrl + L", r, 13, 600, violet(), DT_RIGHT);
         }
         _ => {
             let tab = id >= TAB;
@@ -251,7 +304,7 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
                 13,
                 if selected { 600 } else { 500 },
                 if id == MODE || id == STATS {
-                    VIOLET
+                    violet()
                 } else {
                     ink
                 },
@@ -271,24 +324,25 @@ unsafe fn paint(h: HWND) {
     let x = w / 2;
     let y = (height + s(TOP)) / 2;
     DISPLAY.with_borrow(|p| {
- fill(dc,r,BG);fill(dc,area(0,0,w,s(88)),SURFACE);
- fill(dc,area(0,s(87),w,s(1)),LINE);
+ fill(dc,r,bg());fill(dc,area(0,0,w,s(88)),surface());
+ fill(dc,area(0,s(87),w,s(1)),rule_color());
  mark(dc,s(23),s(22),s(8));
  let end=w-s(329);
- round(dc,area(s(119),s(47),end-s(119),s(35)),if p.editing{VIOLET}else{LINE},s(14));
- round(dc,area(s(120),s(48),end-s(121),s(33)),PANEL,s(13));
- draw(h,dc,&p.info,area(s(14),s(87),w-s(28),s(15)),11,400,if p.error{0xa5adff}else{DIM},DT_LEFT);
+ round(dc,area(s(119),s(47),end-s(119),s(35)),if p.editing{violet()}else{rule_color()},s(14));
+ round(dc,area(s(120),s(48),end-s(121),s(33)),panel(),s(13));
+ draw(h,dc,&p.info,area(s(14),s(87),w-s(28),s(15)),11,400,if p.error{0xa5adff}else{dim()},DT_LEFT);
  if p.start{
   mark(dc,x,y-s(116),s(21));
-  draw(h,dc,"N E X O R A",area(0,y-s(81),w,s(58)),36,650,TEXT,DT_CENTER);
-  draw(h,dc,"Новая вкладка    Ctrl + T           Закрыть    Ctrl + W           Переключить    Ctrl + Tab",area(0,y+s(81),w,s(32)),14,400,DIM,DT_CENTER);
-  draw(h,dc,if p.office{"OFFICE LITE     /     0.1  QA"}else{"BALANCED     /     0.1  QA"},area(0,height-s(53),w,s(26)),12,600,VIOLET,DT_CENTER)
+  draw(h,dc,"N E X O R A",area(0,y-s(81),w,s(58)),36,650,ink_color(),DT_CENTER);
+  draw(h,dc,"Новая вкладка    Ctrl + T           Закрыть    Ctrl + W           Переключить    Ctrl + Tab",area(0,y+s(81),w,s(32)),14,400,dim(),DT_CENTER);
+  draw(h,dc,if p.office{"OFFICE LITE     /     0.2  QA"}else{"BALANCED     /     0.2  QA"},area(0,height-s(53),w,s(26)),12,600,violet(),DT_CENTER)
  }
  });
     EndPaint(h, &ps);
 }
 pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
+        n if n == WM_APP + 2 => emit(h, Event::SaveError),
         WM_CLOSE => emit(h, Event::Quit),
         WM_DESTROY => PostQuitMessage(0),
         WM_SIZE | WM_MOVE => emit(h, Event::Layout),
@@ -325,9 +379,9 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
         WM_ERASEBKGND => return 1,
         WM_CTLCOLOREDIT => {
             let dc = w as HDC;
-            SetTextColor(dc, TEXT);
-            SetBkColor(dc, PANEL);
-            SetDCBrushColor(dc, PANEL);
+            SetTextColor(dc, ink_color());
+            SetBkColor(dc, panel());
+            SetDCBrushColor(dc, panel());
             return GetStockObject(DC_BRUSH) as isize;
         }
         WM_DRAWITEM => {
@@ -341,6 +395,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
 pub unsafe fn init(h: HWND) {
     for (id, name) in [
         (ADD, "Новая вкладка"),
+        (MENU, "Меню"),
         (BACK, "Назад"),
         (NEXT, "Вперёд"),
         (RELOAD, "Обновить"),
@@ -411,7 +466,7 @@ pub unsafe fn arrange(app: &App) {
         }
         ShowWindow(a, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     };
-    let tabw = ((w - 90) / app.tabs.len().min(TABS) as i32).clamp(90, 202);
+    let tabw = ((w - 132) / app.tabs.len().min(TABS) as i32).clamp(90, 202);
     let mut x = 44;
     for i in 0..TABS {
         let visible = app.offset() + i < app.tabs.len();
@@ -422,6 +477,7 @@ pub unsafe fn arrange(app: &App) {
         }
     }
     put(ADD, x, 5, 36, 34, true);
+    put(MENU, w - 55, 5, 50, 34, true);
     for (id, x, w) in [
         (BACK, 8, 36),
         (NEXT, 44, 36),
@@ -476,7 +532,16 @@ pub unsafe fn render(app: &App) {
             } else if t.url.is_empty() {
                 "Введите адрес или поисковый запрос"
             } else {
-                "WebView2    •    QA"
+                match t.life.state {
+                    State::Discarded => "Сохранённая вкладка · F5 для загрузки",
+                    State::Failed => "Ошибка загрузки · F5 для повтора",
+                    State::Restoring => "Подготовка WebView2…",
+                    _ if t.url.starts_with("https://") => {
+                        "HTTPS · защита транспорта, не оценка сайта"
+                    }
+                    _ if t.url.starts_with("http://") => "HTTP · соединение без шифрования",
+                    _ => "Неизвестный статус соединения",
+                }
             }
         ),
         error: !app.note.is_empty(),

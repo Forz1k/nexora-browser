@@ -17,3 +17,7 @@ Each version is a planning target. Security, real compatibility and resource mea
 |1.1+|Optional NEXORA and Aurora AI integrations, sync, network inspector and additional engine/platform research. No page transmission by default.|
 
 Future office workspaces and print-friendly views must function without integrations. Tracking-parameter cleanup must be opt-in and reversible. Download hashing and signature inspection cannot substitute for reputation checks or safe handling.
+
+0.2 is a private engineering candidate. The S1–S7 implementation/remaining-gates
+ledger is in specs/002-secure-foundation/analysis.md. 0.3 automatic resource
+actions are not started; an Office Lite hint is neither a cap nor measured savings.

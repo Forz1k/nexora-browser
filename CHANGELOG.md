@@ -8,3 +8,9 @@
 - Added synthetic fixtures, Windows tests, process measurements, hardware collection, a locked dependency graph and CI.
 
 This milestone does not authorize distribution or a stable release.
+
+## 0.2.0 – engineering candidate
+Generation-bound WebView callbacks, readback of mandatory security settings;
+coalesced background snapshots with LKG and schema migration; native profile,
+bookmark/history, tab list/reopen, search and theme controls; conservative Office
+Lite benchmark protocol, isolated delivery and recovery tests. Not a signed release.
