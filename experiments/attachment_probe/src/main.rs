@@ -160,11 +160,11 @@ mod lab {
             r#"{{"stage":"check_policy","hresult":"{:08x}"}}"#,
             hr.0 as u32
         );
-        if hr.0 == 1 {
-            return Err("policy_requires_user_prompt");
-        }
-        if hr.0 != 0 {
-            return Err("policy_denied_or_unknown");
+        use nexora_attachment_lab::{classify_policy_hresult, PolicyObservation};
+        match classify_policy_hresult(hr.0) {
+            PolicyObservation::Enable => (),
+            PolicyObservation::PromptRequired => return Err("policy_requires_user_prompt"),
+            PolicyObservation::DeniedOrUnknown => return Err("policy_denied_or_unknown"),
         }
         let hr = unsafe { (Interface::vtable(&ae).Save)(Interface::as_raw(&ae)) };
         println!(

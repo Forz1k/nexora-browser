@@ -1,4 +1,5 @@
 //! Platform-independent navigation, lifecycle and storage policy.
+pub mod download_lab;
 pub mod resource;
 pub mod shield;
 mod storage;
