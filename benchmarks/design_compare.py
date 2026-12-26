@@ -93,8 +93,8 @@ def gui_resources(pid):
     finally:k.CloseHandle.argtypes=[ctypes.c_void_p];k.CloseHandle(h)
 
 @contextmanager
-def panel(app,arm):
-    if arm=='candidate':
+def panel(app,arm,v05=False):
+    if arm=='candidate' or v05:
         with inspector(app) as body:
             if 'V03 live=0;' not in body:raise ValueError('home requires no controller')
             yield
@@ -109,6 +109,39 @@ def panel(app,arm):
         try:yield
         finally:
             if dialog()==h:r.g.PostMessage(h,r.c.WM_CLOSE,0,0);r.lab.checked_wait(lambda:not r.g.IsWindow(h))
+
+def configure_shield(app,arm):
+    if arm=='base':return 'NOT_IMPLEMENTED'
+    # Actual native privacy panel and toggle. Assert readback and exit; no hidden switch.
+    r.send_bounded(app.h,r.c.WM_COMMAND,364)
+    def state():
+        if not inline(app) or not r.g.IsWindowVisible(app.control(62)):return None
+        text=app.text(62)
+        if 'Shield: Off' in text:return 'OFF'
+        if 'Shield: Basic' in text:return 'BASIC'
+        return None
+    status=r.lab.checked_wait(state,12)
+    if status!='OFF':
+        if not r.g.IsWindowVisible(app.control(340)):raise ValueError('Shield control invisible')
+        app.click(340)
+        r.lab.checked_wait(lambda:state()=='OFF',12)
+    r.send_bounded(app.h,r.c.WM_COMMAND,63)
+    r.lab.checked_wait(lambda:not r.g.IsWindowVisible(app.control(62)),8)
+    return 'OFF'
+
+def runtime_version(pid,directory):
+    # Version comes from actual WebView2 child image in the exact QA profile/tree.
+    import win32api
+    versions=set()
+    for p in r.lab.group(pid,directory):
+        try:
+            if p.name().lower()!='msedgewebview2.exe':continue
+            if not p.is_running():continue
+            v=win32api.GetFileVersionInfo(p.exe(),'\\')
+            versions.add('.'.join(str(x) for x in (v['ProductVersionMS']>>16,v['ProductVersionMS']&65535,
+                                                  v['ProductVersionLS']>>16,v['ProductVersionLS']&65535)))
+        except (psutil.Error,OSError,KeyError):continue
+    return next(iter(versions)) if len(versions)==1 else None
 
 def trial(args,arm,index,server,tmp):
     n=args.tabs;r.native.exe=getattr(args,arm)
@@ -128,7 +161,10 @@ def trial(args,arm,index,server,tmp):
         r.g.MoveWindow(app.h,0,0,round(1366*dpi/96),round(768*dpi/96),True)
         rec['client_px']=list(r.g.GetClientRect(app.h))[2:];rec['dpi']=ctypes.windll.user32.GetDpiForWindow(app.h)
         if not rec['dpi'] or app.text(6)!='Balanced':raise ValueError('unmatched setup')
-        if arm=='candidate' and inline(app) is None:raise ValueError('wrong candidate')
+        if (arm=='candidate' or args.v05) and inline(app) is None:raise ValueError('wrong candidate')
+        if args.v05:
+            stage='shield-readback'
+            rec['shield_state']=configure_shield(app,arm);rec['profile_scope']='fresh_guest'
         url=f'http://127.0.0.1:{server.server_port}/docs/'
         shot=pathlib.Path(tmp)/'own.png'
         if painted(frame(app,shot),1):raise ValueError('native home passed web oracle')
@@ -138,13 +174,16 @@ def trial(args,arm,index,server,tmp):
             if i not in server.hits or painted(frame(app,shot),(i%10)+1):raise ValueError('wrong document oracle')
             rec['checks']+=1;rec['page_load_paint_ms'].append(round(1000*(time.monotonic()-t),2))
         stage='steady'; rec['state']=r.counter(app,False)
+        if args.v05:
+            rec['runtime_version']=runtime_version(app.p.pid,directory) if n else None
+            if n and not rec['runtime_version']:raise ValueError('runtime version unavailable')
         measure=r.lab.measure(app.p.pid,duration=6,profile=directory)
         rec.update(steady=[safe_sample(s) for s in measure['samples']],cpu_norm=measure['cpu_percent_of_all_threads'],
                    churn=measure['process_churn'],shell=gui_resources(app.p.pid))
         if not n:
             if any(s['count']!=1 for s in measure['samples']):raise ValueError('unexpected engine child')
             stage='native-panel'
-            with panel(app,arm):
+            with panel(app,arm,args.v05):
                 rec['panel']=[safe_sample(s) for s in r.lab.measure(app.p.pid,duration=4,profile=directory)['samples']]
         elif n>=3:
             for i in [n-1,n]*3:
@@ -180,6 +219,7 @@ def trial(args,arm,index,server,tmp):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--tabs',required=True,type=int,choices=(0,1,3,5,10))
+    parser.add_argument('--v05',action='store_true')
     for k in ('base','candidate'):parser.add_argument('--'+k,type=pathlib.Path,required=True)
     a=parser.parse_args()
     if os.name!='nt' or os.getenv('RUNNER_ENVIRONMENT')!='github-hosted' or os.getenv('GITHUB_ACTIONS')!='true':
@@ -197,7 +237,7 @@ def main():
                 for arm in (('base','candidate') if i%2==0 else ('candidate','base')):
                     s.hits.clear();row=trial(a,arm,i,s,tmp);rows.append(row);emit('DESIGN_RAW',row)
                     if row['status']!='OK' or not row['clean'] or not row['unchanged']:raise SystemExit(2)
-        report=gates(rows,a.tabs);emit('DESIGN_RESULT',report)
+        report=gates(rows,a.tabs,v05=a.v05);emit('DESIGN_RESULT',report)
         if report['status']!='PASS':raise SystemExit(2)
     finally:s.shutdown();s.server_close()
 

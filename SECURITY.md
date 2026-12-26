@@ -19,3 +19,8 @@ No handler in the production executable processes web messages. A separate QA-on
 example counts fixed events in an isolated profile, with positive and negative
 controls; it provides no OS actions. Downloads and popups remain blocked, since
 MOTW/reputation, target collision and opener isolation are not qualified.
+
+## 0.5: local filter, not a new trust provider
+Shield Off is the default, including migrated sessions. Basic only affects supported HTTP(S) subresources; exceptions never grant device/download/permission/TLS rights. Rules are compiled-in, limited and immutable, with no imported script, filter downloader, MITM, extension, host modification or external reputation service. If hook registration fails, original WebView security settings remain required and the native page reports interception unavailable. See specs/005-shield-office for scope and sources.
+
+File downloads remain **blocked** before storage (including PDF/Office). File provenance and Windows Attachment Services/OS policy handling at a confirmed destination have not been independently qualified. No opening, print-to-file or export shortcut has been added to bypass the gate.

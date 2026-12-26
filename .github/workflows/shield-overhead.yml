@@ -1,0 +1,23 @@
+name: Shield On Off synthetic overhead
+on:
+  push:
+    branches: [feature/v0.5-shield-office]
+    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'tests/shield_fixture.py', 'tests/native.py', 'tests/inspector_v04.py', 'tests/requirements.txt', 'benchmarks/**', '.github/workflows/shield-overhead.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: '1'
+jobs:
+  shield-5-pairs:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p nexora
+      - run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - run: python benchmarks/shield_overhead.py

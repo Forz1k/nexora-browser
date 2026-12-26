@@ -20,3 +20,6 @@ Generation-bound WebView callbacks, readback of mandatory security settings;
 coalesced background snapshots with LKG and schema migration; native profile,
 bookmark/history, tab list/reopen, search and theme controls; conservative Office
 Lite benchmark protocol, isolated delivery and recovery tests. Not a signed release.
+
+### 0.5 — candidate, not released
+Native Privacy section with local request interception, per-profile Basic opt-in, exact session-only site exceptions, committed site information and evidence counters. WebView2 zoom controls; file downloads still denied. Existing tab and reader lifecycle retained.

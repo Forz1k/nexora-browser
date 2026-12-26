@@ -143,6 +143,70 @@ thread_local! {static DISPLAY:RefCell<Paint>=RefCell::new(Paint::default());}
 // The ID of a native button is a recycled slot, never a document identity. Capture
 // the displayed TabId when Windows delivers BN_CLICKED; never resolve a stale slot later.
 thread_local! {static TAB_BINDINGS:std::cell::Cell<[Option<u64>;TABS]>=const{std::cell::Cell::new([None;TABS])};}
+const SITE_TOOL: usize = 412;
+const TOOL_IDS: [usize; 9] = [
+    BACK, NEXT, RELOAD, ADDRESS, GO, SITE_TOOL, MODE, STATS, MENU,
+];
+thread_local! {
+    static BAR: std::cell::Cell<design::Toolbar> = Default::default();
+    static MEASURED: std::cell::Cell<[i32; 4]> = const { std::cell::Cell::new([54,72,65,41]) };
+    static LABEL_FONT: std::cell::Cell<HFONT> = const { std::cell::Cell::new(null_mut()) };
+    static TIP_TEXT: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
+}
+// Tooltip windows only target this shell's buttons. The retained UTF-16 strings
+// outlive the tooltip HWND and contain no URL, visited title or profile information.
+unsafe fn chrome_tips(h: HWND) {
+    use windows_sys::Win32::UI::Controls::*;
+    InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_WIN95_CLASSES,
+    });
+    let tips = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0,
+        0,
+        0,
+        0,
+        h,
+        null_mut(),
+        null_mut(),
+        null(),
+    );
+    if tips.is_null() {
+        return;
+    }
+    TIP_TEXT.with_borrow_mut(|strings| {
+        for (id, name) in [
+            (BACK, "Назад"),
+            (NEXT, "Вперёд"),
+            (RELOAD, "Обновить / остановить"),
+            (GO, "Перейти"),
+            (SITE_TOOL, "О сайте"),
+            (MODE, "Режим ресурсов (Ctrl+M)"),
+            (STATS, "Центр ресурсов (Ctrl+I)"),
+            (MENU, "Меню браузера"),
+        ] {
+            strings.push(wide(name));
+            let mut item = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: h,
+                uId: GetDlgItem(h, id as i32) as usize,
+                lpszText: strings.last_mut().unwrap().as_mut_ptr(),
+                ..Default::default()
+            };
+            SendMessageW(
+                tips,
+                TTM_ADDTOOLW,
+                0,
+                (&mut item as *mut TTTOOLINFOW) as isize,
+            );
+        }
+    });
+}
 fn bound_id(slot: usize) -> Option<u64> {
     TAB_BINDINGS.get().get(slot).copied().flatten()
 }
@@ -318,6 +382,40 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         draw(h, dc, &text(d.hwndItem), r, 13, 550, dim(), DT_LEFT);
         return;
     }
+    if (ACTION..ACTION + ACTIONS).contains(&id) && DISPLAY.with_borrow(|p| p.view == Page::Settings)
+    {
+        let copy = text(d.hwndItem);
+        if let Some((name, description)) = copy.split_once('\n') {
+            fill(dc, r, bg());
+            round(dc, r, surface(), s(10));
+            let inset = s(10);
+            let name_h = (r.bottom * 53 / 100).max(s(16));
+            draw(
+                h,
+                dc,
+                name,
+                area(inset, 0, r.right - 2 * inset, name_h),
+                14,
+                600,
+                ink_color(),
+                DT_LEFT,
+            );
+            draw(
+                h,
+                dc,
+                description,
+                area(inset, name_h, r.right - 2 * inset, r.bottom - name_h),
+                12,
+                400,
+                dim(),
+                DT_LEFT,
+            );
+            if d.itemState & ODS_FOCUS != 0 {
+                DrawFocusRect(dc, &r);
+            }
+            return;
+        }
+    }
     let x = r.right / 2;
     let y = r.bottom / 2;
     let (active, office, loading) = DISPLAY.with_borrow(|p| (p.active, p.office, p.loading));
@@ -359,6 +457,61 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         NEXT | GO => {
             path(&[(-7, 0), (7, 0)]);
             path(&[(0, -7), (7, 0), (0, 7)])
+        }
+        SITE_TOOL if BAR.get().icons => {
+            path(&[
+                (-6, -6),
+                (0, -8),
+                (6, -6),
+                (6, 0),
+                (4, 4),
+                (0, 7),
+                (-4, 4),
+                (-6, 0),
+                (-6, -6),
+            ]);
+        }
+        MODE if BAR.get().icons => {
+            path(&[(-7, 4), (-2, -5), (2, 2), (7, -4)]);
+        }
+        STATS if BAR.get().icons => {
+            for (dx, top) in [(-6, 0), (0, -6), (6, -2)] {
+                path(&[(dx, top), (dx, 6)])
+            }
+        }
+        MENU if BAR.get().icons => {
+            for dy in [-5, 0, 5] {
+                path(&[(-7, dy), (7, dy)])
+            }
+        }
+        ACTION if DISPLAY.with_borrow(|p| p.view == Page::Resources) => {
+            round(
+                dc,
+                r,
+                if HIGH.get() {
+                    GetSysColor(COLOR_HIGHLIGHT)
+                } else {
+                    violet()
+                },
+                s(8),
+            );
+            draw(
+                h,
+                dc,
+                &text(d.hwndItem),
+                r,
+                13,
+                600,
+                if HIGH.get() {
+                    GetSysColor(COLOR_HIGHLIGHTTEXT)
+                } else {
+                    bg()
+                },
+                DT_CENTER,
+            );
+            if d.itemState & ODS_FOCUS != 0 {
+                DrawFocusRect(dc, &r);
+            }
         }
         ADD => {
             path(&[(-7, 0), (7, 0)]);
@@ -467,29 +620,32 @@ unsafe fn paint(h: HWND) {
             fill(dc, area(side - s(1), 0, s(1), height), rule_color());
         }
         mark(dc, s(23), s(22), s(8));
-        let right = w - s(if g.compact { 142 } else { 230 });
-        round(
-            dc,
-            area(
-                side + s(124),
-                s(g.toolbar),
-                (right - side - s(124)).max(0),
-                s(g.row),
-            ),
-            if p.editing { violet() } else { rule_color() },
-            s(12),
-        );
-        round(
-            dc,
-            area(
-                side + s(125),
-                s(g.toolbar + 1),
-                (right - side - s(126)).max(0),
-                s(g.row - 2),
-            ),
-            panel(),
-            s(11),
-        );
+        let field = BAR.get().field;
+        if field.w > 0 {
+            let frame = area(
+                s(field.x),
+                s(field.y),
+                s(field.x + field.w) - s(field.x),
+                s(field.y + field.h) - s(field.y),
+            );
+            round(
+                dc,
+                frame,
+                if p.editing { violet() } else { rule_color() },
+                s(12),
+            );
+            round(
+                dc,
+                RECT {
+                    left: frame.left + s(1),
+                    top: frame.top + s(1),
+                    right: frame.right - s(1),
+                    bottom: frame.bottom - s(1),
+                },
+                panel(),
+                s(11),
+            );
+        }
         fill(dc, area(side, s(g.status), w - side, s(1)), rule_color());
         draw(
             h,
@@ -586,7 +742,13 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
         n if n == WM_APP + 3 => emit(h, Event::InspectorReady(w as u32)),
         n if n == WM_APP + 2 => emit(h, Event::SaveError),
         WM_CLOSE => emit(h, Event::Quit),
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => {
+            let f = LABEL_FONT.replace(null_mut());
+            if !f.is_null() {
+                DeleteObject(f);
+            }
+            PostQuitMessage(0)
+        }
         WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
             platform_colors();
             emit(h, Event::Focus);
@@ -671,6 +833,10 @@ pub unsafe fn init(h: HWND) {
     for (id, name) in [
         (ADD, "Новая вкладка"),
         (MENU, "Меню"),
+        (SITE_TOOL, "О сайте"),
+        (DIAG_TOGGLE, "Показать диагностику"),
+        (COPY_REPORT, "Копировать отчёт"),
+        (SECTION_PICK, "Выбрать раздел"),
         (BACK, "Назад"),
         (NEXT, "Вперёд"),
         (RELOAD, "Обновить"),
@@ -717,6 +883,7 @@ pub unsafe fn init(h: HWND) {
             .as_ptr(),
             wide(name).as_ptr(),
             WS_CHILD
+                | WS_CLIPSIBLINGS
                 | if caption { 0 } else { WS_TABSTOP }
                 | if caption {
                     13 /* SS_OWNERDRAW */
@@ -743,6 +910,7 @@ pub unsafe fn init(h: HWND) {
             null(),
         );
     }
+    chrome_tips(h);
     SendMessageW(GetDlgItem(h, ADDRESS as i32), 0x00c5, 4096, 0);
     SendMessageW(GetDlgItem(h, SEARCH as i32), 0x00c5, 120, 0);
     SendMessageW(
@@ -753,6 +921,53 @@ pub unsafe fn init(h: HWND) {
     );
 }
 pub unsafe fn edit_font(h: HWND, old: HFONT) -> HFONT {
+    // Geometry and owner drawing share Segoe UI 13 DIP / weight 500. Measure
+    // localized label advances with that exact font, not character counts.
+    let toolbar_font = font(h, 13, 500);
+    let dc = GetDC(h);
+    if !toolbar_font.is_null() && !dc.is_null() {
+        let prev = SelectObject(dc, toolbar_font);
+        let dpi = GetDpiForWindow(h).max(96) as i32;
+        let width = |s: &str| {
+            let content = wide(s);
+            let mut size = SIZE::default();
+            if GetTextExtentPoint32W(dc, content.as_ptr(), (content.len() - 1) as i32, &mut size)
+                != 0
+            {
+                (size.cx * 96 + dpi - 1) / dpi
+            } else {
+                96
+            }
+        };
+        MEASURED.set([
+            width("О сайте"),
+            ["Office Lite", "Balanced", "Custom"]
+                .iter()
+                .map(|n| width(n))
+                .max()
+                .unwrap_or(72),
+            width("Ресурсы"),
+            width("Меню"),
+        ]);
+        SelectObject(dc, prev);
+        for id in [SITE_TOOL, MODE, STATS, MENU] {
+            SendMessageW(
+                GetDlgItem(h, id as i32),
+                WM_SETFONT,
+                toolbar_font as usize,
+                1,
+            );
+        }
+        let prev = LABEL_FONT.replace(toolbar_font);
+        if !prev.is_null() {
+            DeleteObject(prev);
+        }
+    } else if !toolbar_font.is_null() {
+        DeleteObject(toolbar_font);
+    }
+    if !dc.is_null() {
+        ReleaseDC(h, dc);
+    }
     let f = font(h, 16, 400);
     for id in [ADDRESS, SEARCH, LIST, REPORT] {
         SendMessageW(GetDlgItem(h, id as i32), WM_SETFONT, f as usize, 1);
@@ -800,7 +1015,7 @@ pub unsafe fn arrange(app: &App) {
                 scale(h, b.y),
                 scale(h, b.x + b.w) - scale(h, b.x),
                 scale(h, b.y + b.h) - scale(h, b.y),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
         }
         if (IsWindowVisible(a) != 0) != show {
@@ -875,28 +1090,18 @@ pub unsafe fn arrange(app: &App) {
         put(STRIP_PREV, x + 34, 4, 28, g.row, scroll);
         put(STRIP_NEXT, x + 63, 4, 28, g.row, scroll);
     }
-    let y = g.toolbar;
-    let base = g.side;
-    let end = w - if g.compact { 142 } else { 230 };
-    for (id, x, width) in [
-        (BACK, base + 8, 36),
-        (NEXT, base + 44, 36),
-        (RELOAD, base + 80, 36),
-        (GO, end + 3, 32),
-        (STATS, w - 105, 56),
-        (MENU, w - 47, 42),
-    ] {
-        put(id, x, y, width, g.row, true);
+    let toolbar = design::toolbar(g, w, MEASURED.get());
+    let saved = BAR.replace(toolbar);
+    for (i, id) in TOOL_IDS.into_iter().enumerate() {
+        let b = toolbar.slots[i];
+        if b.w == 0 && GetFocus() == GetDlgItem(h, id as i32) {
+            SetFocus(GetDlgItem(h, MENU as i32));
+        }
+        put(id, b.x, b.y, b.w, b.h, b.w > 0);
+        if saved.icons != toolbar.icons {
+            InvalidateRect(GetDlgItem(h, id as i32), null(), 1);
+        }
     }
-    put(
-        ADDRESS,
-        base + 133,
-        y + (g.row - 22) / 2,
-        end - base - 142,
-        22,
-        true,
-    );
-    put(MODE, w - 192, y, 82, g.row, !g.compact);
     put(PIN, 0, 0, 0, 0, false);
     put(SLEEP, 0, 0, 0, 0, false);
     let left = g.web.x;
@@ -942,50 +1147,110 @@ pub unsafe fn arrange(app: &App) {
     );
     let settings = page == Page::Settings;
     let contained = page != Page::Document;
-    let navw = if cw > 720 { 184 } else { 140 };
-    let small = ch < 480;
-    let row_h = if small { 29 } else { 36 };
+    let resources = page == Page::Resources;
+    let narrow_settings = settings && (cw < 600 || ch < 350);
+    let navw = if cw > 740 { 190 } else { 161 };
+    let small = ch < 460;
+    let tab_height = if small { 29 } else { 36 };
     for i in 0..7 {
         put(
             SECTION + i,
             left + 16,
-            top + 78 + i as i32 * (row_h + 2),
+            top + 74 + i as i32 * (tab_height + 2),
             navw,
-            row_h,
-            settings,
+            tab_height,
+            settings && !narrow_settings,
         );
     }
-    let px = left + if settings { navw + 32 } else { 16 };
-    let pw = (left + cw - px - 16).max(0);
+    put(
+        SECTION_PICK,
+        left + 12,
+        top + 68,
+        (cw - 24).clamp(0, 320),
+        32,
+        narrow_settings,
+    );
+    let px = left
+        + if settings && !narrow_settings {
+            navw + 30
+        } else {
+            12
+        };
+    let pw = (left + cw - px - 12).max(0);
     let acts = actions(app);
-    let cols = if pw >= 580 { 3 } else { 2 };
-    let actions_height = acts.len().div_ceil(cols) as i32 * (row_h + 5);
-    let resources = page == Page::Resources;
-    let summary = settings || resources;
-    let summaries: Vec<(&str, String)> = if settings {
-        vec![
-            ("Раздел", section_name(app.native.section).into()),
+    let actions_top = top + if narrow_settings { 108 } else { 76 };
+    let setting_info = settings && matches!(app.native.section, 4..=6);
+    let bottom = top + ch - 8;
+    let remain = (bottom - actions_top).max(0);
+    let cols = if settings {
+        if pw >= 640 || (remain < 370 && pw >= 330) {
+            2
+        } else {
+            1
+        }
+    } else if pw >= 720 {
+        4
+    } else if pw >= 430 {
+        3
+    } else {
+        2
+    };
+    let rows = acts.len().div_ceil(cols) as i32;
+    let info_h = if setting_info {
+        (remain - rows * 48 - 6).clamp(32, if app.native.section == 4 { 124 } else { 82 })
+    } else {
+        0
+    };
+    let row_h = if settings {
+        ((remain - info_h - 6) / rows.max(1) - 4).clamp(25, 60)
+    } else if small {
+        30
+    } else {
+        36
+    };
+    let action_h = rows * (row_h + 4);
+    let diag_h = if resources && app.native.diagnostics {
+        ((remain - 120 - action_h - 38) / 2).clamp(42, 120)
+    } else {
+        0
+    };
+    let filter_top = if resources {
+        actions_top + if small { 50 } else { 58 }
+    } else {
+        actions_top
+    };
+    let action_top = if settings {
+        actions_top + info_h + if info_h > 0 { 6 } else { 0 }
+    } else {
+        bottom - action_h - if resources { 38 + diag_h } else { 0 }
+    };
+    for i in 0..ACTIONS {
+        let width = pw / cols as i32;
+        put(
+            ACTION + i,
+            px + (i % cols) as i32 * width,
+            action_top + (i / cols) as i32 * (row_h + 4),
+            width - 4,
+            row_h,
+            contained && i < acts.len(),
+        );
+    }
+    // Values come from the completed owned-process sample, never an estimate per tab.
+    if resources {
+        let resident = app
+            .native
+            .report
+            .lines()
+            .find_map(|l| l.strip_prefix("Частная резидентная память: "))
+            .unwrap_or(if app.inspecting {
+                "Замер…"
+            } else {
+                "Нет замера"
+            });
+        let cards = [
+            ("Память (USS)", resident.to_owned()),
             (
-                "Оформление",
-                ["Тёмное", "Светлое", "Системное"][app.prefs.appearance.theme.min(2) as usize]
-                    .into(),
-            ),
-        ]
-    } else if resources {
-        vec![
-            (
-                "Режим",
-                if app.custom && app.office {
-                    "Custom"
-                } else if app.office {
-                    "Office Lite"
-                } else {
-                    "Balanced"
-                }
-                .into(),
-            ),
-            (
-                "Контроллеры",
+                "Открыто WebView",
                 app.tabs
                     .iter()
                     .filter(|t| t.view.is_some())
@@ -993,7 +1258,7 @@ pub unsafe fn arrange(app: &App) {
                     .to_string(),
             ),
             (
-                "Сайты защищены",
+                "Защищено от выгрузки",
                 app.tabs
                     .iter()
                     .filter(|t| t.view.is_some() && !t.reader)
@@ -1001,87 +1266,85 @@ pub unsafe fn arrange(app: &App) {
                     .to_string(),
             ),
             (
-                "Выгружены",
+                "Выгружено",
                 app.tabs
                     .iter()
                     .filter(|t| t.life.state == State::Discarded)
                     .count()
                     .to_string(),
             ),
-        ]
-    } else {
-        vec![]
-    };
-    let card_h = if small { 42 } else { 51 };
-    let card_w = (pw / summaries.len().max(1) as i32).min(if settings { 230 } else { 320 });
-    for i in 0..4 {
-        if let Some((name, value)) = summaries.get(i) {
+        ];
+        let n = if pw >= 640 { 4 } else { 2 };
+        for (i, (name, value)) in cards.iter().enumerate() {
             label(
                 GetDlgItem(h, (SUMMARY + i) as i32),
                 &format!("{name}: {value}"),
             );
+            let width = pw / n;
+            put(
+                SUMMARY + i,
+                px + i as i32 * width,
+                actions_top,
+                width - 6,
+                if small { 43 } else { 51 },
+                (i as i32) < n,
+            );
         }
-        put(
-            SUMMARY + i,
-            px + i as i32 * card_w,
-            top + 76,
-            card_w - 6,
-            card_h,
-            summary && i < summaries.len(),
-        );
-    }
-    let bottom = top + ch - 12;
-    let start = top + 76 + if summary { card_h + 8 } else { 0 };
-    let report_h = if settings {
-        (bottom - start - actions_height - 8).clamp(0, if pw < 540 { 144 } else { 104 })
-    } else if resources {
-        ((bottom - start - actions_height - 44) / 3).clamp(54, 128)
     } else {
-        34
-    };
-    let action_top = if settings {
-        start + report_h + 6
-    } else if resources {
-        bottom - report_h - actions_height - 8
-    } else {
-        bottom - actions_height
-    };
-    for i in 0..ACTIONS {
-        let col = i % cols;
-        let row = i / cols;
-        put(
-            ACTION + i,
-            px + col as i32 * (pw / cols as i32),
-            action_top + row as i32 * (row_h + 5),
-            pw / cols as i32 - 5,
-            row_h,
-            contained && i < acts.len(),
-        );
+        for i in 0..4 {
+            put(SUMMARY + i, 0, 0, 0, 0, false);
+        }
     }
     let searchable = contained && !settings;
     let labelw = if small { 91 } else { 110 };
-    put(FILTER_LABEL, px, start, labelw, 30, searchable);
-    put(SEARCH, px + labelw, start, pw - labelw, 30, searchable);
-    let list_y = start + if resources { 38 } else { report_h + 42 };
+    put(FILTER_LABEL, px, filter_top, labelw, 30, searchable);
+    put(SEARCH, px + labelw, filter_top, pw - labelw, 30, searchable);
+    let empty = empty_rows() && matches!(page, Page::Bookmarks | Page::History | Page::Tabs);
+    let list_y = filter_top + if resources { 36 } else { 73 };
     put(
         LIST,
         px,
         list_y,
         pw,
         (action_top - list_y - 6).max(0),
-        searchable,
+        searchable && !empty,
     );
-    let report_y = if settings {
-        start
-    } else if resources {
-        bottom - report_h
+    let half = pw / 2;
+    let toggle_y = bottom - 32 - diag_h;
+    put(
+        DIAG_TOGGLE,
+        px,
+        toggle_y,
+        if app.native.diagnostics {
+            half - 3
+        } else {
+            pw.min(240)
+        },
+        30,
+        resources,
+    );
+    put(
+        COPY_REPORT,
+        px + half,
+        toggle_y,
+        pw - half,
+        30,
+        resources && app.native.diagnostics,
+    );
+    let (report_y, report_h, show_report) = if resources {
+        (bottom - diag_h, diag_h, app.native.diagnostics)
+    } else if settings {
+        (actions_top, info_h, setting_info)
     } else {
-        start + 35
+        (filter_top + 36, if empty { 65 } else { 32 }, contained)
     };
-    put(REPORT, px, report_y, pw, report_h, contained);
-    // Word wrapping and keyboard scrolling are retained; short panels have no decorative scrollbar.
-    if contained {
-        ShowScrollBar(GetDlgItem(h, REPORT as i32), SB_VERT, resources.into());
+    put(REPORT, px, report_y, pw, report_h, show_report);
+    if show_report {
+        ShowScrollBar(
+            GetDlgItem(h, REPORT as i32),
+            SB_VERT,
+            (resources || setting_info).into(),
+        );
     }
     if let Some(view) = &app.current().view {
         let _ = view.ctrl.SetBounds(windows::Win32::Foundation::RECT {

@@ -1,0 +1,5 @@
+# NEXORA Basic 1. Original exact endpoint specifications, not an ABP list.
+1 script pagead2.googlesyndication.com /pagead/js/adsbygoogle.js
+2 fetch www.google-analytics.com /mp/collect
+3 fetch region1.google-analytics.com /mp/collect
+4 script mc.yandex.ru /metrika/tag.js

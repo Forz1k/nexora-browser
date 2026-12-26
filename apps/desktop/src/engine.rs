@@ -9,6 +9,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 pub type Environment = ICoreWebView2Environment;
 pub type Controller = ICoreWebView2Controller;
 pub struct View {
+    pub document: std::rc::Rc<crate::shield_runtime::Document>,
+    pub adjusted_zoom: std::cell::Cell<bool>,
     pub ctrl: Controller,
     pub web: ICoreWebView2,
     requested_low: std::cell::Cell<bool>,
@@ -20,6 +22,7 @@ pub struct View {
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
+            self.document.closed.set(true);
             if !self.closed.get() {
                 let _ = self.ctrl.Close();
             }
@@ -124,6 +127,8 @@ pub unsafe fn attach(
     hwnd: HWND,
     id: Key,
     ctrl: Controller,
+    env: &Environment,
+    shield: std::rc::Rc<crate::shield_runtime::Profile>,
     expected_reader: Option<&'static str>,
 ) -> Result<View> {
     let reader = expected_reader.is_some();
@@ -182,6 +187,14 @@ pub unsafe fn attach(
         .cast::<ICoreWebView2Settings3>()?
         .AreBrowserAcceleratorKeysEnabled(p));
     let generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let document = std::rc::Rc::new(crate::shield_runtime::Document::default());
+    if !reader {
+        document.hooked.set(
+            crate::shield_runtime::install(&web, env, shield, document.clone(), generation.clone())
+                .is_ok(),
+        );
+    }
+    let doc_start = document.clone();
     let nav_start = generation.clone();
     let nav_source = generation.clone();
     let mut token = 0;
@@ -213,7 +226,10 @@ pub unsafe fn attach(
                 } else {
                     let mut n = 0;
                     a.NavigationId(&mut n)?;
-                    nav_start.set(nav_start.get().max(n));
+                    if n >= nav_start.get() {
+                        doc_start.clear();
+                        nav_start.set(n);
+                    }
                     emit(hwnd.0, Event::Started(id, n))
                 }
             }
@@ -434,6 +450,8 @@ pub unsafe fn attach(
         &mut token,
     )?;
     Ok(View {
+        adjusted_zoom: Default::default(),
+        document,
         ctrl,
         web,
         requested_low: std::cell::Cell::new(false),
@@ -444,6 +462,20 @@ pub unsafe fn attach(
     })
 }
 impl View {
+    pub unsafe fn zoom(&self, command: usize) -> Result<f64> {
+        use crate::shield_runtime::{ZOOM_IN, ZOOM_OUT};
+        let mut current = 1.0;
+        self.ctrl.ZoomFactor(&mut current)?;
+        let next = match command {
+            ZOOM_IN => (current * 1.25_f64).clamp(0.5, 3.0),
+            ZOOM_OUT => (current / 1.25_f64).clamp(0.5, 3.0),
+            _ => 1.0,
+        };
+        self.ctrl.SetZoomFactor(next)?;
+        self.ctrl.ZoomFactor(&mut current)?;
+        Ok(current)
+    }
+
     /// Chromium owns its find bar; no frame script or page content flows through the shell.
     pub unsafe fn find_bar(&self, env: &Environment, hwnd: HWND, key: Key) -> Result<()> {
         let options = env
@@ -491,6 +523,7 @@ impl View {
     }
     pub unsafe fn close_confirmed(&self) -> Result<()> {
         self.ctrl.Close()?;
+        self.document.closed.set(true);
         self.closed.set(true);
         Ok(())
     }
@@ -591,4 +624,17 @@ pub unsafe fn process_ids(env: &Environment) -> Result<Vec<u32>> {
         }
     }
     Ok(result)
+}
+
+/// Runtime's own version text, not an engine inferred from the machine registry.
+pub unsafe fn version(env: &Environment) -> Option<String> {
+    let mut p = PWSTR::null();
+    env.BrowserVersionString(&mut p).ok()?;
+    Some(
+        take_pwstr(p)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || ". -".contains(*c))
+            .take(72)
+            .collect(),
+    )
 }

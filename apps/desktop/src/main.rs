@@ -4,6 +4,8 @@ mod panels;
 use panels::*;
 mod engine;
 mod metrics;
+mod privacy;
+mod shield_runtime;
 #[cfg(test)]
 mod test_gate;
 mod ui;
@@ -80,6 +82,9 @@ fn emit(h: HWND, e: Event) {
 fn shortcut(k: u32, ctrl: bool, alt: bool, shift: bool) -> Option<usize> {
     if ctrl {
         return match k {
+            48 | 96 => Some(shield_runtime::ZOOM_RESET),
+            107 | 187 => Some(shield_runtime::ZOOM_IN),
+            109 | 189 => Some(shield_runtime::ZOOM_OUT),
             49..=57 => Some(SHORTCUT_TAB + (k - 49) as usize),
             70 => Some(FIND_DOCUMENT),
             76 => Some(FIND),
@@ -150,6 +155,8 @@ impl Tab {
     }
 }
 struct App {
+    zoom_by_site: std::collections::BTreeMap<String, f64>,
+    shield: std::rc::Rc<shield_runtime::Profile>,
     h: HWND,
     native: Native,
     edit: HWND,
@@ -309,6 +316,18 @@ impl App {
             self.retry(i)
         }
     }
+    unsafe fn apply_site_zoom(&self, i: usize) {
+        if let Some(v) = self.tabs.get(i).and_then(|t| t.view.as_ref()) {
+            let origin = v.document.origin.borrow();
+            if let Some(z) = origin.as_deref().and_then(|o| self.zoom_by_site.get(o)) {
+                if v.ctrl.SetZoomFactor(*z).is_ok() {
+                    v.adjusted_zoom.set(true);
+                }
+            } else if v.adjusted_zoom.replace(false) && v.ctrl.SetZoomFactor(1.0).is_err() {
+                v.adjusted_zoom.set(true);
+            }
+        }
+    }
     unsafe fn select(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
@@ -327,6 +346,7 @@ impl App {
             }
         }
         self.index = i;
+        self.apply_site_zoom(i);
         self.dirty();
         let t = &mut self.tabs[i];
         if let Some(op) = t.flight.as_mut() {
@@ -790,6 +810,32 @@ impl App {
                 return;
             }
         }
+        if matches!(c, shield_runtime::TOGGLE | shield_runtime::EXCEPT) {
+            privacy::change(self, c);
+            panels::refresh(self);
+            return;
+        }
+        if c == shield_runtime::MANAGE {
+            let origins: Vec<String> = self
+                .shield
+                .exceptions
+                .borrow()
+                .iter()
+                .map(str::to_owned)
+                .collect();
+            if origins.is_empty() {
+                self.note = "Исключений в этом сеансе нет".into();
+            } else if let Some(o) = self.choose(&origins).and_then(|i| origins.get(i)) {
+                self.shield.exceptions.borrow_mut().remove(o);
+                self.note = "Исключение снято. Обновите страницу.".into();
+            }
+            panels::refresh(self);
+            return;
+        }
+        if c == shield_runtime::SITE {
+            self.command(SECTION + 4);
+            return;
+        }
         if self.panel_command(c) {
             return;
         }
@@ -822,6 +868,29 @@ impl App {
                     }
                 }
             }
+            shield_runtime::ZOOM_IN | shield_runtime::ZOOM_OUT | shield_runtime::ZOOM_RESET
+                if self.native.page == Page::Document =>
+            {
+                if let Some(v) = &self.tabs[i].view {
+                    let origin = v.document.origin.borrow().clone();
+                    match v.zoom(c) {
+                        Ok(z) => {
+                            self.note = format!("Масштаб вкладки: {:.0}%", 100.0 * z);
+                            if let Some(o) = origin {
+                                if (z - 1.0).abs() < 0.0001 {
+                                    self.zoom_by_site.remove(&o);
+                                } else if self.zoom_by_site.len() < 64
+                                    || self.zoom_by_site.contains_key(&o)
+                                {
+                                    self.zoom_by_site.insert(o, z);
+                                }
+                                v.adjusted_zoom.set(true);
+                            }
+                        }
+                        Err(_) => self.note = "WebView2 не подтвердил изменение масштаба".into(),
+                    }
+                }
+            }
             FOCUS if self.native.page == Page::Document => {
                 if let Some(v) = &self.current().view {
                     let _ = v
@@ -832,6 +901,11 @@ impl App {
             MENU => {
                 let menu = [
                     (SETTINGS, "Настройки"),
+                    (shield_runtime::SITE, "О сайте"),
+                    (MODE, "Режим ресурсов: Balanced / Office Lite"),
+                    (shield_runtime::ZOOM_IN, "Увеличить страницу"),
+                    (shield_runtime::ZOOM_OUT, "Уменьшить страницу"),
+                    (shield_runtime::ZOOM_RESET, "Масштаб 100%"),
                     (APPEARANCE, "Внешний вид"),
                     (TAB_SEARCH, "Поиск вкладок"),
                     (REOPEN, "Вернуть закрытую вкладку"),
@@ -1203,6 +1277,9 @@ impl App {
                         _ => (),
                     }
                 }
+                if self.native.page == Page::Settings && self.native.section == 4 {
+                    panels::refresh(self); // Only while the explicit inspector is open.
+                }
                 let old = self.reclaims;
                 self.resource_tick();
                 if old != self.reclaims {
@@ -1255,6 +1332,8 @@ impl App {
                             self.hwnd(),
                             id,
                             ctrl.clone(),
+                            self.env.as_ref()?,
+                            self.shield.clone(),
                             self.tabs[i]
                                 .reader
                                 .then(|| engine::reader_uri(self.lab_cards)),
@@ -1319,6 +1398,7 @@ impl App {
                             self.note = "Страница не загружена. Проверьте адрес и соединение".into()
                         }
                         if ok {
+                            self.apply_site_zoom(i);
                             if let Some(start) = self.tabs[i].restoring_since.take() {
                                 self.slow_restore = start.elapsed() > Duration::from_secs(2);
                             }
@@ -1618,6 +1698,11 @@ unsafe fn run(args: Vec<String>) {
     init(h);
     let mut f = edit_font(h, null_mut());
     let mut app = App {
+        zoom_by_site: Default::default(),
+        shield: std::rc::Rc::new(shield_runtime::Profile::new(
+            session.shield_enabled,
+            qa.is_some(),
+        )),
         h,
         native: Native::default(),
         edit: GetDlgItem(h, ADDRESS as i32),

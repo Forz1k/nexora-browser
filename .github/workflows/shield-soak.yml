@@ -1,0 +1,25 @@
+name: Shield integrated 60 minute soak V0.5
+on:
+  push:
+    branches: [feature/v0.5-shield-office]
+    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/shield_fixture.py', 'benchmarks/shield_overhead.py', 'tests/tab_strip_stress_v04.py', 'benchmarks/design_compare.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/shield-soak.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'benchmarks/resource_soak.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: '1'
+jobs:
+  integrated-soak-60m:
+    runs-on: windows-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p nexora
+      - run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - name: Preflight the real 11-tab strip before starting the hour
+        run: python tests/tab_strip_stress_v04.py
+      - run: python benchmarks/resource_soak.py --minutes 60 --v05

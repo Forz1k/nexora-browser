@@ -104,9 +104,9 @@ def run():
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
             shell = Browser("--profile=Work")
         g.PostMessage(shell.h,c.WM_COMMAND,43,0)
-        wait(lambda:g.IsWindowVisible(shell.control(62)) and shell.text(343)=="Стартовый экран")
+        wait(lambda:g.IsWindowVisible(shell.control(343)) and "При запуске: последняя вкладка" in shell.text(343))
         shell.click(343)
-        wait(lambda:"список вкладок" in shell.text(62))
+        wait(lambda:"При запуске: список вкладок" in shell.text(343))
         shell.close()
         record("visible startup setting persists",json.loads(current.read_text(encoding="utf-8"))["appearance"]["startup_list"] is True)
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
