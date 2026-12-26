@@ -1,5 +1,7 @@
 """Headed, loopback-only V0.3 state preservation and discard assertions."""
-import http.server, threading, time
+import http.server, threading, tempfile, pathlib, secrets, sys
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"benchmarks"))
+from run import remove_owned_fixture
 from native import Browser,c,g,visible,wait,send_bounded
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -16,17 +18,22 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){document.
 def run():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Page);server.requests=0
     threading.Thread(target=server.serve_forever,daemon=True).start()
+    token=str(secrets.randbits(96));profile=pathlib.Path(tempfile.gettempdir())/('NexoraQA-'+token)
+    profile.mkdir(exist_ok=False);st=profile.lstat();identity=(st.st_dev,st.st_ino)
     app=None
     def passed(name):print('RESOURCE_CASE',name,'PASS',flush=True)
     try:
-        app=Browser();base='http://127.0.0.1:'+str(server.server_port)+'/draft'
+        app=Browser('--qa='+token);base='http://127.0.0.1:'+str(server.server_port)+'/draft'
         app.go(base+'?synthetic=one#frag');wait(lambda:app.text(100)=='Draft ready',30)
         initial=server.requests
         assert app.text(14)==base+'?synthetic=one#frag';passed('live query and fragment kept')
         g.PostMessage(app.h,c.WM_COMMAND,33,0);wait(lambda:app.text(6)=='Custom')
         for idx in range(1,5):
             send_bounded(app.h,c.WM_COMMAND,32)
-            wait(lambda:app.text(100+idx)=='NEXORA READER READY',30)
+            try:wait(lambda:app.text(100+idx)=='NEXORA READER READY',30)
+            except TimeoutError:
+                cap=g.GetWindowText(app.h);label=app.text(100+idx)
+                print("RESOURCE_DIAGNOSTIC",idx,{"blocked":'Схема или адрес запрещены' in cap,"failed":'Не удалось' in cap or 'недоступны' in cap or 'не загружена' in cap,"empty":label=='Новая вкладка',"loading":app.text(4)!='Обновить',"selected":cap.endswith(f'{idx+1} / {idx+1}')},flush=True);raise
             if idx==1:app.click(10) # protect first reader
         wait(lambda:app.text(102).startswith('↥') or app.text(103).startswith('↥'),25)
         passed('host-owned hidden reader really discarded')
@@ -48,4 +55,6 @@ def run():
     finally:
         if app and app.p.poll() is None:app.close()
         server.shutdown();server.server_close()
+        if app and app.p.returncode==0:
+            assert remove_owned_fixture(profile,token,identity),'isolated fixture cleanup failed'
 if __name__=='__main__':run()

@@ -154,6 +154,7 @@ struct App {
     guest: bool,
     recent: Vec<String>,
     session_marks: Vec<String>,
+    lab_cards: bool,
     starting: bool,
     profile: PathBuf,
     note: String,
@@ -259,17 +260,11 @@ impl App {
         let t = &mut self.tabs[i];
         if let Some(v) = &t.view {
             t.life.transition(State::Loading);
-            let result = if t.reader && !self.guest {
-                v.web
-                    .NavigateToString(&HSTRING::from(include_str!("../assets/guide.html")))
-            } else if t.reader {
-                v.web.NavigateToString(&HSTRING::from(
-                    include_str!("../assets/reading-card.html")
-                        .replace("<!--ROWS-->", &"<p>NEXORA reference row.</p>".repeat(4096)),
-                ))
+            let result = v.web.Navigate(&HSTRING::from(if t.reader {
+                engine::reader_uri(self.lab_cards)
             } else {
-                v.web.Navigate(&HSTRING::from(&t.url))
-            };
+                &t.url
+            }));
             if result.is_err() {
                 t.life.transition(State::Failed);
                 self.note = "Не удалось открыть адрес".into();
@@ -489,9 +484,7 @@ impl App {
         if !self.office || Self::unsettled() {
             return;
         }
-        let limit = self
-            .budget
-            .warm_limit(self.mode(), total, self.slow_restore);
+        let limit = self.warm_limit(total);
         let options: Vec<_> = (0..self.tabs.len())
             .filter(|i| self.tabs[*i].reader && self.tabs[*i].view.is_some())
             .map(|i| self.candidate(i))
@@ -903,7 +896,13 @@ impl App {
                 }
             }
             RELOAD | BACK | NEXT | STOP | REFRESH => {
-                if let Some(v) = &self.current().view {
+                if self.current().reader
+                    && matches!(c, RELOAD | REFRESH)
+                    && self.current().view.is_some()
+                    && self.current().life.state != State::Loading
+                {
+                    self.navigate(i);
+                } else if let Some(v) = &self.current().view {
                     let r = match c {
                         BACK => v.web.GoBack(),
                         NEXT => v.web.GoForward(),
@@ -1096,7 +1095,14 @@ impl App {
                     }
                     self.tabs[i].creating = false;
                     if let Some(v) = c.and_then(|ctrl| {
-                        match engine::attach(self.hwnd(), id, ctrl.clone(), self.tabs[i].reader) {
+                        match engine::attach(
+                            self.hwnd(),
+                            id,
+                            ctrl.clone(),
+                            self.tabs[i]
+                                .reader
+                                .then(|| engine::reader_uri(self.lab_cards)),
+                        ) {
                             Ok(v) => Some(v),
                             Err(_) => {
                                 let _ = ctrl.Close();
@@ -1216,11 +1222,13 @@ impl App {
                         || active
                         || self.tabs[i].life.protection.pinned
                         || self.tabs[i].view.as_ref().and_then(|v| v.audio().ok()) != Some(false);
-                    let confirmed = ok
-                        && self.tabs[i].view.as_ref().and_then(|v| v.suspended().ok())
-                            == Some(true);
+                    let observed = self.tabs[i].view.as_ref().and_then(|v| v.suspended().ok());
+                    let confirmed = ok && observed == Some(true);
                     let slept = exact && self.tabs[i].life.finish_sleep(ticket, confirmed);
-                    if wake {
+                    // A callback or readback alone cannot establish that the controller is awake.
+                    // If the operation is not accepted and awake isn't observed, establish a
+                    // known state before leaving it in Background; do not make a newer ticket wake.
+                    if wake || (!slept && observed != Some(false)) {
                         let resumed = self.tabs[i]
                             .view
                             .as_ref()
@@ -1461,6 +1469,7 @@ unsafe fn run() {
         guest: qa.is_some(),
         recent: Vec::new(),
         session_marks: Vec::new(),
+        lab_cards: qa.is_some_and(|s| !s.is_empty()),
         office: session.office,
         pressure: Pressure::default(),
         custom: false,

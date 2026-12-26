@@ -2,8 +2,6 @@ name: Resource engine qualification
 on:
   push:
     branches: [feature/v0.3-resource-engine]
-  pull_request:
-    branches: [feature/v0.2-secure-foundation]
   workflow_dispatch:
 permissions:
   contents: read

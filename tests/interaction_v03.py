@@ -147,6 +147,7 @@ def main():
     threading.Thread(target=s.serve_forever,daemon=True).start()
     app = None
     own_sequence = None
+    stage = "start-synthetic-browser"
     try:
         app = Browser()
         g.ShowWindow(app.h,c.SW_MAXIMIZE)
@@ -155,6 +156,7 @@ def main():
         app.go(f"http://127.0.0.1:{s.server_port}/interact")
         wait(lambda: app.text(100)=="Gesture ready",25)
         # No reads, no backup of unrelated data. OS lock and sequence cover initiation.
+        stage = "clipboard-seed-empty-only"
         with opened_clip(app.h):
             empty = ctypes.windll.user32.CountClipboardFormats()==0
             if empty:
@@ -162,7 +164,9 @@ def main():
                 clip.SetClipboardText(SEED,c.CF_UNICODETEXT)
         if empty:
             own_sequence = seq()
+            stage = "clipboard-trusted-click"
             real_click(app,"QA read clipboard",(31,113,132))
+            stage = "clipboard-browser-outcome"
             wait(lambda: app.text(100) in ("Clipboard denied","Clipboard error","Seed accessible","Unexpected result","No gesture"),12)
             record("trusted_clipboard_read", "PASS: denied" if app.text(100)=="Clipboard denied" else "FAIL: not a confirmed denial")
         else:
@@ -172,8 +176,11 @@ def main():
             f = pathlib.Path(d)/PICK
             f.write_bytes(b"fixture-003")
             for select in (False,True):
+                stage = "click-select" if select else "click-cancel"
                 real_click(app,"QA select file",(120,84,185))
+                stage = "owned-dialog-select" if select else "owned-dialog-cancel"
                 dlg = wait(lambda: owned_dlg(app),12)
+                stage = "choose-synthetic" if select else "cancel-owned"
                 if select:
                     confirm_file(dlg,f)
                 else:
@@ -182,11 +189,42 @@ def main():
                         raise RuntimeError("verified Cancel control unavailable")
                     g.PostMessage(cancel,c.BM_CLICK,0,0)
                 expected = "Fixture selected" if select else "Picker canceled"
+                stage = "page-selected" if select else "page-canceled"
                 wait(lambda: not owned_dlg(app) and app.text(100)==expected,15)
                 record("picker_select" if select else "picker_cancel","PASS: trusted gesture, owned dialog, page observed result")
+
+        # Use the product's actual Resources button, asynchronously. Read only the
+        # exact owned NEXORA dialog, never enumerate text in unrelated windows.
+        for n in (1, 2):
+            stage = "inspector-open-" + str(n)
+            g.PostMessage(app.control(7), c.BM_CLICK, 0, 0)
+            dlg = wait(lambda: owned_dlg(app), 12)
+            if g.GetWindow(dlg, c.GW_OWNER) != app.h or g.GetWindowText(dlg) != "NEXORA   /   Ресурсы":
+                raise RuntimeError("unexpected inspector owner or caption")
+            labels = []
+            def read_own_static(h, _):
+                if g.GetClassName(h) == "Static":
+                    buf = ctypes.create_unicode_buffer(8193)
+                    send_bounded(h, c.WM_GETTEXT, len(buf), ctypes.addressof(buf))
+                    labels.append(buf.value)
+            g.EnumChildWindows(dlg, read_own_static, None)
+            body = "\n".join(labels)
+            # Live rooted scope is mandatory. GPU/per-tab and incomplete rates
+            # remain unavailable rather than becoming synthetic zeros.
+            import re
+            if (not re.search(r"Дерево NEXORA: [1-9]\d* подтверждено", body)
+                or not re.search(r"оболочка: [0-9]+[.,][0-9]+ МиБ", body)
+                or not all(k in body for k in ("Частная резидентная память:", "Private commit:",
+                    "CPU по всем логическим ядрам:", "I/O чтение/запись (не только диск):",
+                    "Процессы профиля (SDK, отдельно):", "GPU, hard faults и память отдельных вкладок: UNAVAILABLE",
+                    "V03 live=1; suspended=0; discarded=0; safe=0; protected=1;", "Вкладка: Active;"))):
+                raise RuntimeError("inspector missing scoped state or metrics")
+            g.PostMessage(g.GetDlgItem(dlg, 1), c.BM_CLICK, 0, 0)
+            wait(lambda: not g.IsWindow(dlg) and app.text(100) == "Fixture selected", 8)
+            record("inspector_readback_" + str(n), "PASS: owned dialog, live rooted/SDK scopes, unavailable fields and protected tab; closed to original document")
     except Exception as e:
         # Never log potentially identifying paths, dialog content or clipboard values.
-        record("harness","FAIL: "+type(e).__name__)
+        record("harness","FAIL: "+stage+" "+type(e).__name__)
         raise SystemExit(1) from None
     finally:
         if app:

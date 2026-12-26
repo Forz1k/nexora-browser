@@ -95,7 +95,38 @@ pub unsafe fn create(hwnd: HWND, env: &Environment, id: Key) -> Result<()> {
     )
 }
 
-pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller, reader: bool) -> Result<View> {
+// Compiled, immutable payloads only. NEVER authorize a general data origin,
+/// user-supplied data, redirects, file paths or HTTP sites on this controller.
+pub fn reader_uri(lab: bool) -> &'static str {
+    use std::sync::OnceLock;
+    static GUIDE: OnceLock<String> = OnceLock::new();
+    static LAB: OnceLock<String> = OnceLock::new();
+    (if lab { &LAB } else { &GUIDE }).get_or_init(|| {
+        let html = if lab {
+            include_str!("../assets/reading-card.html")
+                .replace("<!--ROWS-->", &"<p>NEXORA reference row.</p>".repeat(4096))
+        } else {
+            include_str!("../assets/guide.html").to_string()
+        };
+        // RFC3986 unreserved ASCII only. No raw ?, #, %, whitespace or Unicode.
+        const SAFE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        format!(
+            "data:text/html;charset=utf-8,{}",
+            percent_encoding::utf8_percent_encode(&html, SAFE)
+        )
+    })
+}
+pub unsafe fn attach(
+    hwnd: HWND,
+    id: Key,
+    ctrl: Controller,
+    expected_reader: Option<&'static str>,
+) -> Result<View> {
+    let reader = expected_reader.is_some();
     let web = ctrl.CoreWebView2()?;
     let settings = web.Settings()?;
     if reader {
@@ -171,8 +202,8 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller, reader: bool) -> Res
                 let mut uri = PWSTR::null();
                 let url = a.Uri(&mut uri).ok().map(|_| take_pwstr(uri));
                 if !url.as_deref().is_some_and(|s| {
-                    if reader {
-                        s == "about:blank"
+                    if let Some(expected) = expected_reader {
+                        s == expected
                     } else {
                         browser_core::checked(s).is_some()
                     }
@@ -227,12 +258,25 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller, reader: bool) -> Res
         })
         .is_ok();
     web.add_NavigationCompleted(
-        &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             if let Some(a) = args {
                 let mut ok = BOOL(0);
                 let mut n = 0;
                 a.NavigationId(&mut n)?;
                 a.IsSuccess(&mut ok)?;
+                if reader && ok.as_bool() {
+                    if let Some(web) = sender {
+                        let mut p = PWSTR::null();
+                        if web.DocumentTitle(&mut p).is_ok() {
+                            let title = take_pwstr(p);
+                            // Accept the SDK's actual title only, not a synthesized readiness signal.
+                            if matches!(title.as_str(), "NEXORA READER READY" | "Справка NEXORA")
+                            {
+                                emit(hwnd.0, Event::Title(id, n, title))
+                            }
+                        }
+                    }
+                }
                 emit(hwnd.0, Event::Done(id, n, ok.as_bool()))
             }
             Ok(())

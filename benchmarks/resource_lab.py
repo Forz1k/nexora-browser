@@ -67,22 +67,55 @@ def painted(app,shot):
             2<=b[1]-a[1]<=48 and abs(a[3]-b[1])<=12)
 
 def counter(app,old):
-    # All dialogs/controls belong to the exact newly launched synthetic QA process.
-    g.PostMessage(app.h, c.WM_COMMAND,7,0)
-    dlg=lab.checked_wait(lambda: visible(app.p.pid,'#32770'),10)[0]
-    parts=[]
-    def visit(h,_):
-        if g.GetClassName(h)=='Static':
+    # Use the same control and WM_CLOSE sequence as the known V0.2 recovery check.
+    # A Win32 MessageBox HWND can exist before its static children are populated.
+    g.PostMessage(app.control(7),c.BM_CLICK,0,0)
+    def owned():
+        # A visible dialog alone isn't enough: use PID + class + exact caption + owner.
+        for h in visible(app.p.pid,'#32770'):
+            try:
+                if g.GetWindow(h,c.GW_OWNER)==app.h and g.GetWindowText(h).rstrip().endswith("Ресурсы"):
+                    return h
+            except OSError:
+                continue
+        return None
+    dlg=None
+    def parse():
+        parts=[]
+        # FindWindowExW returns NULL at normal list end; unlike GetDlgItem it
+        # does not raise pywintypes.error when a transient control isn't created yet.
+        find=ctypes.windll.user32.FindWindowExW
+        find.argtypes=(ctypes.c_void_p,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_wchar_p)
+        find.restype=ctypes.c_void_p
+        child=0
+        for _ in range(32):
+            child=find(dlg,child,"Static",None)
+            if not child:break
             buff=ctypes.create_unicode_buffer(8193)
-            send_bounded(h,c.WM_GETTEXT,len(buff),ctypes.addressof(buff))
+            send_bounded(child,c.WM_GETTEXT,len(buff),ctypes.addressof(buff))
             parts.append(buff.value)
+        try:return compact_counts('\n'.join(parts),old)
+        except ValueError:return None
     try:
-        g.EnumChildWindows(dlg,visit,None)
-        return compact_counts('\n'.join(parts),old)
+        dlg=lab.checked_wait(owned,12)
+        # Standard MessageBox may initialize Text after its top-level HWND is visible.
+        try:
+            from pywinauto import Desktop
+            root=Desktop(backend="uia").window(handle=dlg)
+            nodes=root.descendants(control_type="Text")
+            if g.IsWindow(dlg) and owned()==dlg:
+                parts=[v.window_text() for v in nodes if v.process_id()==app.p.pid]
+                try:return compact_counts("\n".join(parts),old)
+                except ValueError:pass
+        except (RuntimeError, ValueError, OSError, AttributeError):
+            pass
+        return lab.checked_wait(parse,8)
     finally:
-        ok=g.GetDlgItem(dlg,1)
-        if ok:g.PostMessage(ok,c.BM_CLICK,0,0)
-        lab.checked_wait(lambda:not g.IsWindow(dlg),5)
+        if dlg is None:
+            dlg=owned()
+        if dlg and g.IsWindow(dlg) and owned()==dlg:
+            g.PostMessage(dlg,c.WM_CLOSE,0,0)
+            lab.checked_wait(lambda:not g.IsWindow(dlg),8)
 
 def caption(app,idx,n):
     return bool(re.search(rf'\b{idx+1}\s*/\s*{n+1}\s*$',g.GetWindowText(app.h)))
@@ -158,7 +191,16 @@ def trial(n,attempt,arm,exe,base_exe):
                 row['switches'].append(dict(was_discarded=cold,ms=round(1000*(time.monotonic()-t),2)))
         row['result']='OK'
     except PressureStop:row['result']='ABORTED_RESOURCE_PRESSURE'
-    except (Exception, KeyboardInterrupt) as ex:row['result']='BLOCKED_'+stage+'_'+type(ex).__name__
+    except (Exception, KeyboardInterrupt) as ex:
+        row['result']='BLOCKED_'+stage+'_'+type(ex).__name__
+        # Numeric OS error plus fixed diagnostic booleans only; no title, URI or arbitrary exception messages.
+        code=getattr(ex,'winerror',None)
+        row['winerror']=code if type(code) is int else None
+        if stage in ('load','switch') and app:
+            try:row['last_probe']=dict(selected=caption(app,i,i) if stage=='load' else caption(app,idx,n),
+                fixture_title=app.text(100+(i if stage=='load' else idx)%6)=='NEXORA READER READY',
+                navigation_finished=app.text(4)=='Обновить')
+            except Exception:pass
     finally:
         if s:
             s.shutdown();s.server_close()
