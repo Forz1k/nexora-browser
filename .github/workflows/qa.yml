@@ -61,6 +61,9 @@ jobs:
         run: python tests/resource_windows.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
         run: python tests/interaction_v03.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
+        name: Distinguish cold reader recreation from warm tab switches
+        run: python tests/resource_reload_v03.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         name: Recheck MSVC GUI candidate identity
         shell: pwsh
