@@ -1,5 +1,6 @@
 """Private Windows QA: deterministic sharing violation and restart on a native-only tab.
 Does not claim a power-cut test, a real disk-full test, or a mid-fsync crash."""
+import os
 import json
 import pathlib
 import secrets
@@ -9,7 +10,7 @@ import time
 
 import win32con as c
 import win32file
-from native import Browser, wait
+from native import Browser, wait, visible, g
 
 
 def run():
@@ -19,6 +20,7 @@ def run():
 
     def record(case, ok):
         records[case] = "PASS" if ok else "FAIL"
+        print(case, records[case], flush=True)
         output.write_text(json.dumps(records, indent=2), encoding="utf-8")
         if not ok:
             raise AssertionError(case)
@@ -56,6 +58,46 @@ def run():
         record("save works once other handle is gone", True)
         shell.close()
         record("graceful exit", shell.p.returncode == 0)
+        shell = None
+
+        # Actual GUI confirmation and actual sharing violation, separate fixture state.
+        # Post WM_COMMAND to the exact owned window (same handler as the menu).
+        before = json.dumps({"version": 2, "urls": [""], "office": False,
+                             "active": 0, "pinned": [False],
+                             "history": ["https://synthetic.invalid/forget"],
+                             "bookmarks": ["https://synthetic.invalid/keep"]}).encode()
+        # Guest startup intentionally drops history/bookmarks. A named profile is needed;
+        # point only this new child at a unique disposable LOCALAPPDATA, never the owner's.
+        local=root / "Private Windows test"
+        current=local / "NexoraBrowser" / "Work" / "session.json"
+        current.parent.mkdir(parents=True,exist_ok=False)
+        current.write_bytes(before)
+        h = win32file.CreateFile(str(current), c.GENERIC_READ,
+                                 c.FILE_SHARE_READ | c.FILE_SHARE_WRITE,
+                                 None, c.OPEN_EXISTING, c.FILE_ATTRIBUTE_NORMAL, None)
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+            shell = Browser("--profile=Work")
+        def confirm_history_clear():
+            g.PostMessage(shell.h, c.WM_COMMAND, 25, 0)
+            dlg = wait(lambda: visible(shell.p.pid, "#32770"), 8)[0]
+            g.PostMessage(g.GetDlgItem(dlg, 1), c.BM_CLICK, 0, 0)
+            wait(lambda: not visible(shell.p.pid, "#32770"), 8)
+        confirm_history_clear()
+        wait(lambda: ("не подтверждена" in g.GetWindowText(shell.h).lower()
+                      or "не удалось сохранить" in g.GetWindowText(shell.h).lower()), 12)
+        record("clear failure reports no durable confirmation",
+               "очистка подтверждена" not in g.GetWindowText(shell.h).lower())
+        record("clear failure retains original primary", current.read_bytes() == before)
+        h.Close()
+        h = None
+        confirm_history_clear()
+        wait(lambda: "очистка подтверждена" in g.GetWindowText(shell.h).lower(), 12)
+        data = json.loads(current.read_text(encoding="utf-8"))
+        record("clear success acknowledges only matching committed snapshot",
+               data.get("history") == [] and data.get("bookmarks") == ["https://synthetic.invalid/keep"])
+        shell.close()
+        record("clear scenario graceful exit", shell.p.returncode == 0)
     finally:
         if h is not None:
             h.Close()

@@ -123,11 +123,34 @@ impl Session {
         }
     }
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&self.clean())?;
+        self.save_with(file, replace_blob)
+    }
+    // A single replacement primitive is injectable for phase-specific fault tests.
+    // Success means both file replacements completed, not a hardware power-loss guarantee.
+    fn save_with(
+        &self,
+        file: &Path,
+        mut replace: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let cleaned = self.clean();
+        let bytes = serde_json::to_vec(&cleaned)?;
         if bytes.len() > LIMIT {
             return Err(bad());
         }
         let backup = file.with_extension("bak");
+        // Never rotate over a future version, even if the primary is currently readable.
+        // An unavailable backup is also an error, not permission to overwrite it.
+        match read_one(&backup).and_then(|b| Self::parse(&b)) {
+            Ok(_) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                ) => {}
+            Err(e) => return Err(e),
+        }
         let prior = match read_one(file).and_then(|b| Self::parse(&b)) {
             Ok(s) => Some(s),
             Err(e)
@@ -148,11 +171,11 @@ impl Session {
         };
         if let Some(mut valid) = prior {
             // A clear must survive both a new commit and recovery from an existing backup.
-            valid.history.retain(|u| self.history.contains(u));
-            valid.bookmarks.retain(|u| self.bookmarks.contains(u));
-            replace_blob(&backup, &serde_json::to_vec(&valid)?)?;
+            valid.history.retain(|u| cleaned.history.contains(u));
+            valid.bookmarks.retain(|u| cleaned.bookmarks.contains(u));
+            replace(&backup, &serde_json::to_vec(&valid)?)?;
         }
-        replace_blob(file, &bytes)
+        replace(file, &bytes)
     }
 }
 pub fn safe_entry(p: &Path) -> io::Result<()> {
@@ -225,6 +248,16 @@ struct Slot {
     latest: u64,
     result: Option<(u64, io::Result<()>)>,
 }
+/// Latest requested snapshot outcome; Pending is never a successful durable clear.
+/// Stored means the file replacement sequence returned success; it is not proof
+/// against device firmware/power failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WriteStatus {
+    Idle,
+    Pending,
+    Stored,
+    Failed,
+}
 /// UI enqueues into a latest-only slot; file I/O never holds the mutex or touches COM.
 pub struct Writer {
     slot: Arc<(Mutex<Slot>, Condvar)>,
@@ -285,6 +318,19 @@ impl Writer {
             self.last += 1;
             q.pending = Some((self.last, s));
             c.notify_one()
+        }
+    }
+    pub fn status(&self) -> WriteStatus {
+        if self.last == 0 {
+            return WriteStatus::Idle;
+        }
+        let q = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        if q.latest < self.last {
+            return WriteStatus::Pending;
+        }
+        match q.result.as_ref() {
+            Some((n, Ok(()))) if *n == self.last => WriteStatus::Stored,
+            _ => WriteStatus::Failed,
         }
     }
     pub fn error(&self) -> bool {
@@ -368,6 +414,89 @@ mod tests {
         assert!(sess("https://a.org/").save(&f).is_err());
         assert_eq!(fs::read_to_string(f).unwrap(), v);
         fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn preserve_future_backup_even_with_valid_primary() {
+        let d = dir();
+        let f = d.join("s.json");
+        let a = sess("https://a.org/");
+        a.save(&f).unwrap();
+        let future = br#"{"version":99}"#;
+        fs::write(f.with_extension("bak"), future).unwrap();
+        assert_eq!(Session::load(&f).unwrap().0, a.clean());
+        assert_eq!(
+            sess("https://b.org/").save(&f).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(f.with_extension("bak")).unwrap(), future);
+        assert_eq!(Session::load(&f).unwrap().0, a.clean());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn fault_during_clear_does_not_claim_success_and_keeps_primary() {
+        for phase in [0, 1] {
+            let d = dir();
+            let f = d.join("s.json");
+            let mut a = sess("https://a.org/");
+            a.history = vec!["https://forget.org/".into()];
+            a.bookmarks = vec!["https://keep.org/".into()];
+            a.save(&f).unwrap();
+            a.save(&f).unwrap();
+            let original = fs::read(&f).unwrap();
+            let mut b = a.clone();
+            b.history.clear();
+            let mut calls = 0;
+            let err = b.save_with(&f, |p, bytes| {
+                let current = calls;
+                calls += 1;
+                if current == phase {
+                    return Err(io::Error::other("injected replacement failure"));
+                }
+                replace_blob(p, bytes)
+            });
+            assert!(err.is_err());
+            assert_eq!(fs::read(&f).unwrap(), original);
+            assert_eq!(Session::load(&f).unwrap().0, a.clean());
+            if phase == 1 {
+                // Backup is already scrubbed; primary is unchanged and operation failed.
+                let backup = Session::parse(&fs::read(f.with_extension("bak")).unwrap()).unwrap();
+                assert!(backup.history.is_empty());
+                assert_eq!(backup.bookmarks, a.bookmarks);
+            }
+            b.save(&f).unwrap();
+            fs::write(&f, b"{").unwrap();
+            assert!(Session::load(&f).unwrap().0.history.is_empty());
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+    #[test]
+    fn latest_write_status_is_not_an_old_success() {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (next_tx, next_rx) = mpsc::sync_channel(1);
+        let mut count = 0;
+        let mut w = Writer::spawn(move |_| {
+            count += 1;
+            entered_tx.send(count).unwrap();
+            if count == 2 {
+                next_rx.recv().unwrap();
+                return Err(io::Error::other("test failure"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.status(), WriteStatus::Idle);
+        w.submit(sess("first"));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while w.status() != WriteStatus::Stored && std::time::Instant::now() < deadline {
+            thread::yield_now()
+        }
+        assert_eq!(w.status(), WriteStatus::Stored);
+        w.submit(sess("second"));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+        assert_eq!(w.status(), WriteStatus::Pending);
+        next_tx.send(()).unwrap();
+        assert!(w.finish(Duration::from_secs(3)).is_err());
     }
     #[test]
     fn oversized_and_truncated() {

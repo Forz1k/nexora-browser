@@ -1,0 +1,4 @@
+# Resource Engine 0.3
+A background controller can be expensive, but a reload is not a restore of site state. Keep native Win32, a single STA and one locked Evergreen environment per profile. No automatic suspension or discard of arbitrary websites. Goal: establish the cost and useful scope of releasing verified immutable content. No physical deployment, license change, release or merge. This is a new branch atop the reviewed 0.2 commit 1d2bd90e26b08af2a8cbbc89ac4663c505691ffc.
+
+User flows: retain a synthetic editor unmodified during memory pressure; manually cancel/confirm unload and recover a sanitized location; explicitly enable Office mode, observe known-safe inactive reader controllers released, restore original fixed content; inspect telemetry; save a temporary deep link without writing it to a profile. Owner approval is a separate gate.

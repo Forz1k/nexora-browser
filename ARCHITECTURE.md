@@ -64,3 +64,6 @@ also capture the current navigation generation in the callback STA. SourceChange
 does not itself expose a navigation ID. Same-document and redirect ordering still
 depend on WebView2's event semantics. Explicit sleep rechecks the selected view and
 audio after the modal loop, rejects pending state changes, and never enables auto-discard.
+
+## 0.3 (supersedes earlier policy/metrics)
+See [ADR-003](specs/003-resource-engine/ADR-001.md) and [requirements](specs/003-resource-engine/traceability.md). Live URLs are kept separately from sanitized persisted descriptors; exact deep links can be retained explicitly in the current window only. Read-only guides are session-only. Inspector collects on demand off the UI apartment. Closing a controller is not killing a renderer.

@@ -21,3 +21,5 @@ Future office workspaces and print-friendly views must function without integrat
 0.2 is a private engineering candidate. The S1–S7 implementation/remaining-gates
 ledger is in specs/002-secure-foundation/analysis.md. 0.3 automatic resource
 actions are not started; an Office Lite hint is neither a cap nor measured savings.
+
+0.3 resource qualification: segregate built-in read-only pages from unknown interactive sites. Gate any broader automation on editor/capture protection and independent client results.

@@ -1,0 +1,2 @@
+# Execution
+1. Freeze V0.2 with exact commit/tree; rerun baseline. 2. Add pure candidate guards/pressure state and real WebView adapter. 3. Harden persistence outcomes and independent Inspector. 4. Run existing UI/negative/recovery tests plus owned read-only vs real editor, clear under sharing violation, file chooser and clipboard fixture. 5. Matched trials, separate build provenance, Windows physical plan. Final evidence is in the private QA archive, not in this public source tree. No generic auto-discard or enabling downloads as a substitute for proof.

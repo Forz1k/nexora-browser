@@ -1,4 +1,6 @@
-# NEXORA Browser 0.1
+# NEXORA Browser 0.3
+
+V0.3: [Resource Engine](specs/003-resource-engine/ADR-001.md) · [Qualification](benchmarks/RESOURCE_LAB.md). Private QA, not release-approved.
 
 Экспериментальная оболочка на Rust для Windows x64. Для первого запуска распакуйте QA-пакет и оставьте EXE рядом с WebView2Loader.dll. Сборка не подписана. Не используйте её для рабочих данных, платежей и настоящих учётных записей. Не обходите предупреждения Windows или правила организации.
 

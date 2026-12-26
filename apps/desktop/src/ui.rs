@@ -90,6 +90,14 @@ pub const PROFILE: usize = 27;
 pub const THEME: usize = 28;
 pub const ALL_TABS: usize = 29;
 pub const CLEAR_MARKS: usize = 30;
+pub const DISCARD: usize = 31;
+pub const READER: usize = 32;
+pub const CUSTOM: usize = 33;
+pub const SESSION_MARK: usize = 34;
+pub const SESSION_OPEN: usize = 35;
+pub const CUSTOM_TWO: usize = 36;
+pub const CUSTOM_THREE: usize = 37;
+pub const RESET_MODE: usize = 38;
 
 #[derive(Default)]
 pub struct Paint {
@@ -335,13 +343,14 @@ unsafe fn paint(h: HWND) {
   mark(dc,x,y-s(116),s(21));
   draw(h,dc,"N E X O R A",area(0,y-s(81),w,s(58)),36,650,ink_color(),DT_CENTER);
   draw(h,dc,"Новая вкладка    Ctrl + T           Закрыть    Ctrl + W           Переключить    Ctrl + Tab",area(0,y+s(81),w,s(32)),14,400,dim(),DT_CENTER);
-  draw(h,dc,if p.office{"OFFICE LITE     /     0.2  QA"}else{"BALANCED     /     0.2  QA"},area(0,height-s(53),w,s(26)),12,600,violet(),DT_CENTER)
+  draw(h,dc,if p.office{"OFFICE LITE     /     0.3  QA"}else{"BALANCED     /     0.3  QA"},area(0,height-s(53),w,s(26)),12,600,violet(),DT_CENTER)
  }
  });
     EndPaint(h, &ps);
 }
 pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
+        n if n == WM_APP + 3 => emit(h, Event::InspectorReady),
         n if n == WM_APP + 2 => emit(h, Event::SaveError),
         WM_CLOSE => emit(h, Event::Quit),
         WM_DESTROY => PostQuitMessage(0),
@@ -501,7 +510,7 @@ pub unsafe fn arrange(app: &App) {
         (height + TOP) / 2 + 4,
         536,
         56,
-        app.current().url.is_empty(),
+        app.current().url.is_empty() && !app.current().reader,
     );
     if let Some(v) = &app.current().view {
         let _ = v.ctrl.SetBounds(windows::Win32::Foundation::RECT {
@@ -529,6 +538,8 @@ pub unsafe fn render(app: &App) {
                 &app.note
             } else if t.life.state == State::Loading {
                 "Загрузка…"
+            } else if t.reader {
+                "Локальная справка · без сети и сценариев"
             } else if t.url.is_empty() {
                 "Введите адрес или поисковый запрос"
             } else {
@@ -545,7 +556,7 @@ pub unsafe fn render(app: &App) {
             }
         ),
         error: !app.note.is_empty(),
-        start: t.url.is_empty(),
+        start: t.url.is_empty() && !t.reader,
         loading: t.life.state == State::Loading,
         editing,
     });
@@ -586,7 +597,9 @@ pub unsafe fn render(app: &App) {
     }
     label(
         GetDlgItem(h, MODE as i32),
-        if app.office {
+        if app.custom {
+            "Custom"
+        } else if app.office {
             "Office Lite"
         } else {
             "Balanced"

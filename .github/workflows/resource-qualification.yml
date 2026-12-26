@@ -1,0 +1,85 @@
+name: Resource engine qualification
+on:
+  push:
+    branches: [feature/v0.3-resource-engine]
+    # Interactive qualification is long-running. A GUI-only observer fix must
+    # not interrupt or duplicate the existing same-application comparison.
+    # Dispatch manually on workflow-only changes that alter measurement stages.
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'benchmarks/**'
+      - 'tests/native.py'
+      - 'tests/server.py'
+      - 'tests/requirements.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matched:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        tabs: [3, 5, 10]
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d2bd90e26b08af2a8cbbc89ac4663c505691ffc
+          path: .baseline
+          persist-credentials: false
+      - name: Build exact baseline and candidate once on same hosted VM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git -C .baseline rev-parse 'HEAD^{tree}') -ne 'e6db35754217b9efbe97cb097dd1bf345252f714') {throw 'Baseline tree mismatch'}
+          rustc -vV
+          $h=git rev-parse HEAD; $t=git rev-parse 'HEAD^{tree}'; "TESTED_SOURCE head=$h tree=$t"
+          $runtime=Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application" -Directory -ErrorAction SilentlyContinue | Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' | Sort-Object { [Version]$_.Name } -Descending | Select-Object -First 1
+          if ($runtime) { "INSTALLED_RUNTIME_DIRECTORY " + $runtime.Name } else { 'INSTALLED_RUNTIME_DIRECTORY UNAVAILABLE' }
+          cargo build --locked --release -p nexora
+          if ($LASTEXITCODE) {throw 'Candidate build failed'}
+          Push-Location .baseline
+          try { cargo build --locked --release -p nexora; if ($LASTEXITCODE) {throw 'Baseline build failed'} } finally { Pop-Location }
+          New-Item -ItemType Directory -Path 'qa/Тест кандидата','qa/Контроль версии' -Force | Out-Null
+          Copy-Item 'target/release/nexora.exe' -Destination 'qa/Тест кандидата/'
+          Copy-Item '.baseline/target/release/nexora.exe' -Destination 'qa/Контроль версии/'
+          if (Test-Path 'target/release/WebView2Loader.dll') {Copy-Item 'target/release/WebView2Loader.dll' -Destination 'qa/Тест кандидата/'}
+          if (Test-Path '.baseline/target/release/WebView2Loader.dll') {Copy-Item '.baseline/target/release/WebView2Loader.dll' -Destination 'qa/Контроль версии/'}
+          "V03_TESTED_CANDIDATE_SHA256 " + (Get-FileHash 'qa/Тест кандидата/nexora.exe').Hash
+          "V02_TESTED_BASELINE_SHA256 " + (Get-FileHash 'qa/Контроль версии/nexora.exe').Hash
+      - name: Install only locked QA dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - name: Protocol and analyzer regressions
+        run: python -m unittest discover -s benchmarks -p 'test*protocol.py' -v
+      - name: Five interleaved pairs per arm with anonymous raw samples
+        run: python benchmarks/resource_lab.py --candidate 'qa/Тест кандидата/nexora.exe' --baseline 'qa/Контроль версии/nexora.exe' --tabs ${{ matrix.tabs }}
+      - name: Independent aggregate replay
+        run: python benchmarks/resource_protocol.py qa/resource-${{ matrix.tabs }}.jsonl
+  soak-30m:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p nexora
+      - run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - name: Protected synthetic live editor plus discardable static readers
+        run: python benchmarks/resource_soak.py
