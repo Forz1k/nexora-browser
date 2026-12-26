@@ -4,6 +4,7 @@ import ctypes as C
 from ctypes import wintypes as W
 from itertools import combinations
 import json
+import time
 
 # Do not call native.py or launch a browser outside this explicit test environment.
 def main():
@@ -31,11 +32,55 @@ def main():
     seq_seen=None
     def owned(h):
         return h and wp.GetWindowThreadProcessId(h)[1]==app.p.pid and g.GetAncestor(h,2)==app.h
+    def visible_owned(i):
+        h=app.control(i)
+        return bool(owned(h) and g.IsWindowVisible(h))
+    def bar_state():
+        return (g.GetClientRect(app.h), u.GetDpiForWindow(app.h),
+                tuple((i,g.GetWindowRect(app.control(i))) for i in ids if visible_owned(i)))
+    def wait_layout(mode):
+        # WM_SIZE / WM_COMMAND return to this process before the shell's posted
+        # Event::Layout/Command are drained. Require the actual new horizontal /
+        # vertical geometry and the menu's right margin within the *new* client.
+        def ready():
+            dpi=u.GetDpiForWindow(app.h)
+            w=g.GetClientRect(app.h)[2]
+            left,top,*_=g.GetWindowRect(app.control(2))
+            x,y=g.ScreenToClient(app.h,(left,top))
+            x*=96/dpi;y*=96/dpi
+            menu_right=g.ScreenToClient(app.h,g.GetWindowRect(app.control(20))[2:])[0]
+            current=(mode==40 and x<20 and y>24) or (mode==41 and x>65 and y<12) or (mode==42 and 55<=x<=65 and y<12)
+            if not (current and 2<=(w-menu_right)*96/dpi<=10):
+                return False
+            first=bar_state()
+            time.sleep(.05)
+            return first if first==bar_state() else False
+        return wait(ready,5)
     def realclick(i):
-        h=app.control(i); l,t,r,b=g.GetWindowRect(h);pt=((l+r)//2,(t+b)//2)
-        if not (owned(h) and g.GetForegroundWindow()==app.h and g.IsWindowVisible(h) and g.WindowFromPoint(pt)==h):
-            raise ValueError(f'not an owned reachable button: {i}')
+        def target():
+            h=app.control(i)
+            if not visible_owned(i) or not g.IsWindowEnabled(h) or g.GetForegroundWindow()!=app.h:
+                return None
+            l,t,r,b=g.GetWindowRect(h);pt=((l+r)//2,(t+b)//2)
+            return pt if g.WindowFromPoint(pt)==h else None
+        first=wait(target,5)
+        # Mouse movement itself may give an asynchronous resize/focus event
+        # time to change the hit target. No hidden control WM_COMMAND/BM_CLICK:
+        # check the real coordinates again before any physical click.
+        mouse.move(coords=first)
+        pt=target()
+        if first!=pt:
+            raise ValueError(f'not a stable owned reachable button: {i}')
+        event(dict(real_click=i,rect=list(g.GetWindowRect(app.control(i)))))
         mouse.click(coords=pt)
+    class GuiInfo(C.Structure):
+        _fields_=[('size',W.DWORD),('flags',W.DWORD)]+[(s,W.HWND) for s in
+                  ('active','focus','capture','menu','move','caret')]+[('rect',W.RECT)]
+    u.GetGUIThreadInfo.argtypes=[W.DWORD,C.POINTER(GuiInfo)];u.GetGUIThreadInfo.restype=W.BOOL
+    def focus():
+        info=GuiInfo();info.size=C.sizeof(info)
+        ok=u.GetGUIThreadInfo(wp.GetWindowThreadProcessId(app.h)[0],C.byref(info))
+        return info.focus if ok else None
     def keys(sequence):
         if g.GetForegroundWindow()!=app.h: raise ValueError('foreground left owned window')
         send_keys(sequence,pause=.025)
@@ -84,19 +129,29 @@ def main():
             g.MoveWindow(app.h,0,0,width,height,True)
             for cmd in (40,41,42):
                 send_bounded(app.h,c.WM_COMMAND,cmd)
-                # Await WM_SIZE/queued command evidence, not the geometry of the previous mode.
-                def layout_applied():
-                    back=g.ScreenToClient(app.h,g.GetWindowRect(app.control(2))[:2])[0]*96/u.GetDpiForWindow(app.h)
-                    return (cmd==40 and back<20) or (cmd==41 and back>65) or (cmd==42 and 55<=back<=65)
-                wait(layout_applied,5)
+                wait_layout(cmd)
                 obs=observe()
                 ol,ot,orr,ob=g.GetWindowRect(app.h); actual=[orr-ol,ob-ot]
                 event(dict(requested_outer=[width,height],actual_outer=actual,exact_outer=actual==[width,height],mode=cmd,**obs))
-        send_bounded(app.h,c.WM_COMMAND,40);g.MoveWindow(app.h,0,0,980,640,True)
+        # Independently exercise the actual compact icon button where measurable
+        # (rather than only asserting it is present), then restore the initial mode.
+        send_bounded(app.h,c.WM_COMMAND,41)
+        wait_layout(41)
+        if observe()['controls'].get(6,{}).get('icon_only'):
+            realclick(6)
+            wait(lambda:app.text(6)=='Office Lite')
+            realclick(6)
+            wait(lambda:app.text(6)=='Balanced')
+            event(dict(compact_mode_click='PASS'))
+        else:
+            event(dict(compact_mode_click='NOT_RUN: observed client did not require a compact mode icon'))
+        send_bounded(app.h,c.WM_COMMAND,40)
+        wait_layout(40)
+        g.MoveWindow(app.h,0,0,980,640,True)
         g.SetForegroundWindow(app.h)
-        wait(lambda:g.IsWindowVisible(app.control(7)))
+        wait_layout(40)
         realclick(7)
-        wait(lambda:g.IsWindowVisible(app.control(370)))
+        wait(lambda:visible_owned(370))
         if g.IsWindowVisible(app.control(62)): raise AssertionError('diagnostics initially expanded')
         realclick(370)
         wait(lambda:g.IsWindowVisible(app.control(62)) and 'V03 live=0;' in app.text(62),15)
@@ -111,9 +166,14 @@ def main():
         keys('{ESC}');wait(lambda:not g.IsWindowVisible(app.control(63)))
         # Synthetic address only; never navigate. Verify long Unicode survives native selection/copy.
         addr='https://пример.invalid/'+'каталог/'*100+'?метка=тест#часть'
-        keys('^l');send_bounded(app.edit,c.WM_SETTEXT,0,addr);keys('^l')
-        sel=send_bounded(app.edit,0x00b0)
-        if (sel & 0xffff)!=0 or (sel>>16)!=len(addr):raise AssertionError('address not fully selected')
+        keys('^l');wait(lambda:focus()==app.edit)
+        send_bounded(app.edit,c.WM_SETTEXT,0,addr)
+        # Place the caret at the end first so a merely stale selection cannot pass.
+        send_bounded(app.edit,0x00b1,len(addr),len(addr));keys('^l')
+        def selected_whole_address():
+            sel=send_bounded(app.edit,0x00b0)
+            return focus()==app.edit and app.text(14)==addr and (sel & 0xffff)==0 and (sel>>16)==len(addr)
+        wait(selected_whole_address,5)
         before=u.GetClipboardSequenceNumber();keys('^c')
         def ours():
             owner=u.GetClipboardOwner()
@@ -125,6 +185,14 @@ def main():
             seq_seen=u.GetClipboardSequenceNumber()
         finally:clip.CloseClipboard()
         event(dict(status='PASS',clipboard='synthetic round trip',cases=21,mixed_dpi='NOT_RUN',narrator='NOT_RUN',ime='NOT_RUN'))
+    except Exception as e:
+        # Record only synthetic window geometry + owned control IDs, not
+        # clipboard payload or captions from unrelated windows.
+        event(dict(status='FAIL',error=type(e).__name__,client=bar_state()[0],
+                   focus=g.GetDlgCtrlID(focus()) if owned(focus()) else None,
+                   visible_panels=[i for i in (63,370,62,343) if visible_owned(i)],
+                   geometry=bar_state()[2]))
+        raise
     finally:
         if seq_seen is not None and u.GetClipboardSequenceNumber()==seq_seen and owned(u.GetClipboardOwner()):
             clip.OpenClipboard(app.h)
