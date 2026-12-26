@@ -2,6 +2,20 @@ name: Resource engine qualification
 on:
   push:
     branches: [feature/v0.3-resource-engine]
+    # Interactive qualification is long-running. A GUI-only observer fix must
+    # not interrupt or duplicate the existing same-application comparison.
+    # Dispatch manually on workflow-only changes that alter measurement stages.
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'benchmarks/**'
+      - 'tests/native.py'
+      - 'tests/server.py'
+      - 'tests/requirements.txt'
   workflow_dispatch:
 permissions:
   contents: read
