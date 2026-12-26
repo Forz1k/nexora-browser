@@ -24,7 +24,7 @@ try {
     }
     if ($Verify) {
         Invoke-CargoChecked fmt --all --check
-        Invoke-CargoChecked clippy --locked --workspace --all-targets -- -D warnings
+        Invoke-CargoChecked clippy --locked --workspace --all-targets '--' -D warnings
         Invoke-CargoChecked test --workspace --locked
         Invoke-CargoChecked audit
         Invoke-CargoChecked deny --locked check

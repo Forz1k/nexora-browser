@@ -1,0 +1,11 @@
+# Security and support
+
+This is unsigned, experimental software. Do not enter credentials or sensitive data. Use patched Windows and a supported Evergreen runtime. Follow enterprise controls. Do not disable sandboxing, isolation, TLS checks, SmartScreen, enterprise proxy rules or endpoint protection.
+
+The shell accepts HTTP(S) top-level navigation, disables host objects, web messages, default context menus, saved passwords and autofill, and rejects new windows, downloads, external URI launches, screen capture, permission prompts and invalid certificates. This costs compatibility. The absence of a native message handler is a separate protection. A JavaScript object can still be visible on a page. TLS does not establish that a site is trustworthy.
+
+The shell never promotes a page to a borderless fullscreen OS window. Clipboard behavior under a real user gesture, file upload pickers, drag-and-drop restrictions, embedded subframes and PDF actions need further review. No claims about SmartScreen coverage, protected playback or certificate pinning. See the [threat model](docs/threat-model.md).
+
+Report sensitive defects through GitHub private vulnerability reporting if available. Otherwise request a private contact channel without posting details. Do not attach account data, real addresses, tokens, dumps or profiles to public issues.
+
+Review security advisories before each candidate and after runtime changes. Keep Evergreen updates enabled, restart the application to adopt a new version and rerun the matrix. Stop testing untrusted sites when a relevant patch is unavailable. A future CEF build requires tracking upstream Chromium patches, rebuilding the entire sandboxed bundle and validating subprocess isolation before distribution. A signed installer, signed update manifests, verified rollback protection and independent testing are release gates.

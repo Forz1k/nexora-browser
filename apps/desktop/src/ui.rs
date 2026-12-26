@@ -170,14 +170,16 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         let pp: Vec<_> = pts.iter().map(|(a, b)| (x + s(*a), y + s(*b))).collect();
         line(dc, &pp, ink, s(2))
     };
+    // Lucide line geometry translated to the centre of each native button.
+    // Upstream revision and ISC/MIT notices are in THIRD_PARTY_NOTICES.md.
     match id {
         BACK => {
             path(&[(7, 0), (-7, 0)]);
-            path(&[(-1, -6), (-7, 0), (-1, 6)])
+            path(&[(0, -7), (-7, 0), (0, 7)])
         }
         NEXT | GO => {
             path(&[(-7, 0), (7, 0)]);
-            path(&[(1, -6), (7, 0), (1, 6)])
+            path(&[(0, -7), (7, 0), (0, 7)])
         }
         ADD => {
             path(&[(-7, 0), (7, 0)]);
@@ -185,21 +187,26 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         }
         RELOAD if loading => fill(dc, area(x - s(5), y - s(5), s(10), s(10)), ink),
         RELOAD => {
-            path(&[
-                (6, -1),
-                (3, -6),
-                (-3, -6),
-                (-7, -2),
-                (-7, 3),
-                (-3, 7),
-                (3, 7),
-                (6, 4),
-            ]);
-            path(&[(6, -7), (6, -1), (0, -1)])
+            let pen = CreatePen(PS_SOLID, s(2), ink);
+            let old = SelectObject(dc, pen);
+            Arc(
+                dc,
+                x - s(8),
+                y - s(8),
+                x + s(9),
+                y + s(9),
+                x + s(7),
+                y - s(4),
+                x + s(8),
+                y,
+            );
+            SelectObject(dc, old);
+            DeleteObject(pen);
+            path(&[(7, -8), (7, -4), (3, -4)])
         }
         CLOSE.. => {
-            path(&[(-4, -4), (4, 4)]);
-            path(&[(-4, 4), (4, -4)])
+            path(&[(-5, -5), (5, 5)]);
+            path(&[(-5, 5), (5, -5)])
         }
         START => {
             let t = s(22);
@@ -263,7 +270,7 @@ unsafe fn paint(h: HWND) {
     let height = r.bottom;
     let x = w / 2;
     let y = (height + s(TOP)) / 2;
-    DISPLAY.with_borrow(|p|{
+    DISPLAY.with_borrow(|p| {
  fill(dc,r,BG);fill(dc,area(0,0,w,s(88)),SURFACE);
  fill(dc,area(0,s(87),w,s(1)),LINE);
  mark(dc,s(23),s(22),s(8));
@@ -477,7 +484,16 @@ pub unsafe fn render(app: &App) {
         loading: t.life.state == State::Loading,
         editing,
     });
-    DISPLAY.with_borrow(|p| label(h, &format!("NEXORA    /    QA    •    {}", p.info)));
+    let caption = if app.note.is_empty() {
+        format!(
+            "NEXORA    /    QA    •    {} / {}",
+            app.index + 1,
+            app.tabs.len()
+        )
+    } else {
+        format!("NEXORA    /    QA    •    {}", app.note)
+    };
+    label(h, &caption);
     for (i, t) in app.tabs.iter().skip(app.offset()).take(TABS).enumerate() {
         let a = GetDlgItem(h, (TAB + i) as i32);
         let title = if !t.title.is_empty() {

@@ -13,6 +13,9 @@ use std::{
     time::Instant,
 };
 use ui::*;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_3, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+};
 use windows::core::HSTRING;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::{
@@ -213,7 +216,9 @@ impl App {
         }
         self.policy();
         if let Some(v) = &self.current().view {
-            let _=v.ctrl.MoveFocus(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            let _ = v
+                .ctrl
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
     }
     unsafe fn add(&mut self) {
@@ -252,7 +257,16 @@ impl App {
             self.note = "Сон недоступен. Проверьте загрузку, звук и закрепление".into();
             return;
         }
-        if MessageBoxW(self.h,wide("Вкладка перейдёт в фон. Таймеры, видео и работа страницы могут приостановиться. Сохраните изменения перед продолжением.").as_ptr(),wide("Приостановить вкладку?").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK{return}
+        let warning="Вкладка перейдёт в фон. Таймеры, видео и работа страницы могут приостановиться. Сохраните изменения перед продолжением.";
+        if MessageBoxW(
+            self.h,
+            wide(warning).as_ptr(),
+            wide("Приостановить вкладку?").as_ptr(),
+            MB_OKCANCEL | MB_DEFBUTTON2,
+        ) != IDOK
+        {
+            return;
+        }
         if self.tabs.len() == 1 {
             self.add()
         } else {
@@ -282,7 +296,9 @@ impl App {
             }
             FOCUS => {
                 if let Some(v) = &self.current().view {
-                    let _=v.ctrl.MoveFocus(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    let _ = v
+                        .ctrl
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                 }
             }
             ADD => self.add(),
@@ -300,7 +316,24 @@ impl App {
                 self.policy()
             }
             STATS => {
-                let message=format!("{}\n\nРежим     {}\nФоновые вкладки     {}\nСвободно ОЗУ     {} МиБ\n\nАвтовыгрузка отключена для защиты данных.\nOffice Lite уменьшает цель памяти фоновых страниц.\nGPU и точная память вкладки недоступны.",metrics::snapshot(),if self.office{"Office Lite"}else{"Balanced"},self.tabs.len()-1,metrics::available().map(|m|m.to_string()).unwrap_or_else(||"—".into()));
+                let mode = if self.office {
+                    "Office Lite"
+                } else {
+                    "Balanced"
+                };
+                let free = metrics::available()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "—".into());
+                let live = self.tabs.iter().filter(|t| t.view.is_some()).count();
+                let asleep = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.life.state == State::Suspended)
+                    .count();
+                let message=format!(
+                    "{}\n\nРежим     {mode}\nКонтроллеры     {live}     •     Сон     {asleep}\nСвободно ОЗУ     {free} МиБ\n\nАвтовыгрузка отключена для защиты данных.\nOffice Lite уменьшает цель памяти фоновых страниц.\nGPU и точная память вкладки недоступны.",
+                    metrics::snapshot()
+                );
                 MessageBoxW(
                     self.h,
                     wide(&message).as_ptr(),
@@ -312,9 +345,16 @@ impl App {
             GO | SUBMIT => {
                 if let Some(url) = address(&text(self.edit)) {
                     SetFocus(self.h);
-                    self.tabs[i].url = url;
-                    self.tabs[i].title.clear();
-                    self.navigate(i);
+                    if let Some(v) = &self.tabs[i].view {
+                        // Keep showing the committed source until SourceChanged.
+                        if v.web.Navigate(&HSTRING::from(url)).is_err() {
+                            self.note = "Не удалось открыть адрес".into();
+                        }
+                    } else {
+                        self.tabs[i].url = url;
+                        self.tabs[i].title.clear();
+                        self.navigate(i);
+                    }
                 } else {
                     self.note = "Недопустимый адрес. Разрешены HTTP и HTTPS".into()
                 }
@@ -449,8 +489,11 @@ impl App {
                     self.env = None
                 }
                 for i in 0..self.tabs.len() {
-                    if self.tabs[i].id == id || browser && self.tabs[i].view.is_some() {
+                    if self.tabs[i].id == id
+                        || browser && (self.tabs[i].view.is_some() || self.tabs[i].creating)
+                    {
                         self.tabs[i].view = None;
+                        self.tabs[i].creating = false;
                         self.tabs[i].life.transition(State::Failed);
                         self.tabs[i].id = self.unique();
                     }
@@ -461,7 +504,7 @@ impl App {
                 if let Some(i) = self.locate(id) {
                     if !self.tabs[i].life.finish_sleep(ticket, ok) {
                         if let Some(v) = &self.tabs[i].view {
-                            let _=v.web.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3>().and_then(|v|v.Resume());
+                            let _ = v.web.cast::<ICoreWebView2_3>().and_then(|v| v.Resume());
                         }
                         self.note = "Сон отменён или недоступен".into()
                     }
@@ -656,7 +699,13 @@ unsafe fn run() {
     drop(app);
     drop(_lock);
     if qa == Some("") {
-        let _ = fs::remove_dir_all(profile);
+        // The Evergreen browser may release profile files after Close returns.
+        for _ in 0..15 {
+            if fs::remove_dir_all(&profile).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 #[cfg(test)]

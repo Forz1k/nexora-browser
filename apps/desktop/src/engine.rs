@@ -20,12 +20,27 @@ impl Drop for View {
     }
 }
 pub unsafe fn start(hwnd: HWND, path: &str) -> Result<()> {
+    let expected = std::path::PathBuf::from(path);
+    std::fs::create_dir_all(&expected).map_err(|_| windows::Win32::Foundation::E_ACCESSDENIED)?;
     CreateCoreWebView2EnvironmentWithOptions(
         PCWSTR::null(),
         &HSTRING::from(path),
         None,
         &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
-            emit(hwnd.0, Event::Environment(result.ok().and(env)));
+            // Policy or an environment override can redirect the user data directory.
+            // Never navigate in a profile other than the one the shell locked.
+            let verified = result.ok().and(env).filter(|e| {
+                let mut actual = PWSTR::null();
+                if e.cast::<ICoreWebView2Environment7>()
+                    .and_then(|v| v.UserDataFolder(&mut actual))
+                    .is_err()
+                {
+                    return false;
+                }
+                let actual = std::path::PathBuf::from(take_pwstr(actual));
+                matches!((expected.canonicalize(), actual.canonicalize()), (Ok(a), Ok(b)) if a == b)
+            });
+            emit(hwnd.0, Event::Environment(verified));
             Ok(())
         })),
     )
@@ -45,6 +60,15 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
     let settings = web.Settings()?;
     settings.SetIsWebMessageEnabled(false)?;
     settings.SetAreHostObjectsAllowed(false)?;
+    let mut messages = BOOL(1);
+    let mut objects = BOOL(1);
+    settings.IsWebMessageEnabled(&mut messages)?;
+    settings.AreHostObjectsAllowed(&mut objects)?;
+    if messages.as_bool() || objects.as_bool() {
+        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+    }
+    ctrl.cast::<ICoreWebView2Controller4>()?
+        .SetAllowExternalDrop(false)?;
     settings.SetAreDevToolsEnabled(false)?;
     settings.SetAreDefaultContextMenusEnabled(false)?;
     settings.SetAreDefaultScriptDialogsEnabled(false)?;
@@ -55,6 +79,17 @@ pub unsafe fn attach(hwnd: HWND, id: u64, ctrl: Controller) -> Result<View> {
     privacy.SetIsPasswordAutosaveEnabled(false)?;
     privacy.SetIsGeneralAutofillEnabled(false)?;
     let mut token = 0;
+    web.cast::<ICoreWebView2_27>()?.add_ScreenCaptureStarting(
+        &ScreenCaptureStartingEventHandler::create(Box::new(move |_, a| {
+            if let Some(a) = a {
+                a.SetCancel(true)?;
+                a.SetHandled(true)?;
+                emit(hwnd.0, Event::Notice(id, "Захват экрана запрещён"));
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
     web.add_NavigationStarting(
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
