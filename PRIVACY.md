@@ -17,3 +17,6 @@ copy too. This is not a secure disk wipe or deletion of cookies, open tabs, or
 WebView2's own history. Shell entries contain normalized URL paths (which may
 still be sensitive), no query or fragment. Search uses only the explicitly
 submitted query and the selected Google, DuckDuckGo or Bing service.
+
+## Shield 0.5
+By default filtering is Off. Basic is an explicit per-profile preference. The exception button applies to one exact HTTP(S) origin (scheme, ASCII host, effective port) until exit; no sites/exceptions, request URLs, headers or page text are recorded in reports. Aggregate callback counters last only for this process; “Blocked” means the SDK actually accepted a local 403. Counts do not include unobserved traffic. Scheme/origin are not a certificate-vetted “safe site” verdict. Clearing shell history/bookmarks does not clear WebView2 storage or externally saved files. See the native Privacy section for the current controller's status.

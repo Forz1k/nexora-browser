@@ -87,12 +87,18 @@ impl Appearance {
         }
     }
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 fn one() -> u8 {
     1
 }
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Session {
+    // When filtering is off, continue writing the compatible V3 schema.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shield_enabled: bool,
     pub version: u8,
     pub tabs: Vec<TabDescriptor>,
     pub office: bool,
@@ -157,7 +163,8 @@ impl Session {
             }
         }
         Self {
-            version: 3,
+            version: if self.shield_enabled { 4 } else { 3 },
+            shield_enabled: self.shield_enabled,
             tabs,
             active,
             office: self.office,
@@ -188,7 +195,7 @@ impl Session {
             Some(val) => val.as_u64().ok_or_else(bad)?,
             None => 1,
         };
-        let s: Self = match version {
+        let mut s: Self = match version {
             1 | 2 => {
                 let mut old: Legacy = serde_json::from_value(v)?;
                 if old.urls.len() > MAX_TABS || old.pinned.len() > MAX_TABS {
@@ -226,7 +233,7 @@ impl Session {
                     ..Self::default()
                 }
             }
-            3 => serde_json::from_value(v)?,
+            3 | 4 => serde_json::from_value(v)?,
             0 => return Err(bad()),
             _ => {
                 return Err(io::Error::new(
@@ -235,6 +242,11 @@ impl Session {
                 ))
             }
         };
+        // The pre-Shield format cannot express consent (even if a producer writes a
+        // new-looking field into the old version).
+        if version < 4 {
+            s.shield_enabled = false;
+        }
         if s.tabs.len() > MAX_TABS
             || s.history.len() > 100
             || s.bookmarks.len() > 100
@@ -778,6 +790,32 @@ mod tests {
             s.clean()
         );
         fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn shield_is_opt_in_and_does_not_export_site_data() {
+        let v3 = br#"{"version":3,"tabs":[],"office":false}"#;
+        let mut s = Session::parse(v3).unwrap();
+        assert!(!s.shield_enabled);
+        assert!(
+            !Session::parse(br#"{"version":3,"tabs":[],"office":false,"shield_enabled":true}"#)
+                .unwrap()
+                .shield_enabled
+        );
+        assert_eq!(s.clean().version, 3);
+        assert!(!String::from_utf8(serde_json::to_vec(&s.clean()).unwrap())
+            .unwrap()
+            .contains("shield"));
+        s.shield_enabled = true;
+        let upgraded = s.clean();
+        assert_eq!(upgraded.version, 4);
+        assert!(
+            Session::parse(&serde_json::to_vec(&upgraded).unwrap())
+                .unwrap()
+                .shield_enabled
+        );
+        assert!(!String::from_utf8(s.export_settings().unwrap())
+            .unwrap()
+            .contains("shield"));
     }
     #[test]
     fn migration() {

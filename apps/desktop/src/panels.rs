@@ -40,6 +40,9 @@ pub const STARTUP: usize = 86;
 pub const SECTION: usize = 360;
 pub const SUMMARY: usize = 91;
 pub const FILTER_LABEL: usize = 95;
+pub const DIAG_TOGGLE: usize = 370;
+pub const COPY_REPORT: usize = 371;
+pub const SECTION_PICK: usize = 372;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum Page {
     #[default]
@@ -59,6 +62,7 @@ pub struct Native {
     pub request: u32,
     pub report: String,
     pub sorted: bool,
+    pub diagnostics: bool,
     pub undo: Option<(Page, usize, String)>,
     pub generation: u64,
 }
@@ -126,15 +130,34 @@ pub fn actions(app: &App) -> Vec<(usize, &'static str)> {
                 (STATS, "Центр ресурсов"),
             ],
             4 => vec![
+                (
+                    crate::shield_runtime::TOGGLE,
+                    if app.shield.mode.get() == browser_core::shield::ShieldMode::Off {
+                        "Включить Shield"
+                    } else {
+                        "Выключить Shield"
+                    },
+                ),
+                (
+                    crate::shield_runtime::EXCEPT,
+                    if crate::privacy::origin(app)
+                        .as_deref()
+                        .is_some_and(|o| app.shield.exceptions.borrow().contains(o))
+                    {
+                        "Снять исключение"
+                    } else {
+                        "Исключить этот сайт"
+                    },
+                ),
                 (CLEAR, "Очистить историю…"),
                 (CLEAR_MARKS, "Очистить закладки…"),
-                (SESSION_OPEN, "Ссылки сеанса"),
+                (crate::shield_runtime::MANAGE, "Снять исключение…"),
             ],
             5 => vec![(PROFILE, "Открыть профиль…")],
             _ => vec![(READER, "Локальная справка")],
         },
         Page::Resources => vec![
-            (STATS, "Обновить"),
+            (STATS, "Обновить замер"),
             (DRY_RUN, "Освободить…"),
             (SORT, "Порядок / имя"),
             (OPEN_ROW, "К вкладке"),
@@ -167,9 +190,127 @@ fn settings_detail(a: &App) -> String {
  1=>format!("Вкладки: {}. Ширина панели: {} DIP.\r\nCtrl+1…8 выбирает вкладку, Ctrl+9 — последнюю. Ctrl+Tab переключает по порядку.\r\nВ списке доступны поиск, переход и перемещение. Перетаскивание и средняя кнопка работают на заголовке вкладки.",["сверху","слева","узкая панель"][p.layout.min(2) as usize],p.width),
  2=>format!("Тема: {}. Акцент {} из 6. Плотность: {}.\r\nСокращение движения: {}. В этой версии нет постоянно работающих анимаций.\r\nСистемная высокая контрастность имеет приоритет над палитрой.",["тёмная","светлая","системная"][p.theme.min(2) as usize],p.accent+1,["обычная","компактная","свободная"][p.density.min(2) as usize],if p.reduced_motion{"включено"}else{"выключено"}),
  3=>format!("Режим: {:?}. Пользовательский бюджет: {}.\r\nБюджет мягкий; порог относится только к подходящим неизменяемым карточкам.\r\nОбычные сайты автоматически не выгружаются. ¹Нажатие переключает Office Lite / Balanced.",a.mode(),a.custom_warm),
- 4=>"Загрузки файлов и внешние протоколы заблокированы. Пароли здесь не хранятся.\r\nТочные ссылки сохраняются только до закрытия окна и только после отдельного подтверждения.\r\nИстория и закладки не сохраняют query и fragment.".into(),
+ 4=>crate::privacy::detail(a),
  5=>format!("Текущий профиль: {}.\r\nПрофили изолированы по каталогу. Переключение открывает отдельное окно другого профиля, не переносит вкладки и не закрывает это окно.",if a.guest{"тестовый / гостевой"}else{a.profile.file_name().and_then(|v|v.to_str()).unwrap_or("Основной")}),
- _=>"NEXORA Browser 0.4 · экспериментальная сборка\r\nWin32 / GDI и Microsoft Edge WebView2 Evergreen.\r\nОкно, адресная строка и настройки не являются веб-страницей.\r\nЭто не публичный релиз и не сертификация для клиентской Windows.".into()}
+ _=>"NEXORA Browser 0.5 · экспериментальная сборка\r\nWin32 / GDI и Microsoft Edge WebView2 Evergreen.\r\nОкно, адресная строка и настройки не являются веб-страницей.\r\nЭто не публичный релиз и не сертификация для клиентской Windows.".into()}
+}
+// A setting is a native focusable button. Its accessible name carries both
+// the actual state and a short explanation, not a painted approximation.
+fn setting_row(a: &App, cmd: usize, name: &str) -> String {
+    let p = &a.prefs.appearance;
+    let mode = if a.custom {
+        "Custom"
+    } else if a.office {
+        "Office Lite"
+    } else {
+        "Balanced"
+    };
+    let toggle = |v: bool| {
+        if v {
+            "включено"
+        } else {
+            "выключено"
+        }
+    };
+    let (heading, description) = match cmd {
+        ENGINE => (
+            format!(
+                "Поисковик: {}",
+                ["Google", "DuckDuckGo", "Bing"]
+                    .get(a.prefs.search as usize)
+                    .unwrap_or(&"Google")
+            ),
+            "Для запросов в адресной строке",
+        ),
+        STARTUP => (
+            format!(
+                "При запуске: {}",
+                if p.startup_list {
+                    "список вкладок"
+                } else {
+                    "последняя вкладка"
+                }
+            ),
+            "Изменить без загрузки сайтов",
+        ),
+        BOOKMARKS => (
+            format!("Быстрые ссылки: {}", a.prefs.bookmarks.len()),
+            "Открыть закладки этого профиля",
+        ),
+        TAB_SEARCH => (
+            format!("Вкладки сессии: {}", a.tabs.len()),
+            "Найти вкладку или изменить порядок",
+        ),
+        HORIZONTAL | VERTICAL | COLLAPSED => (
+            name.to_owned(),
+            if p.layout as usize == cmd - HORIZONTAL {
+                "Выбрано сейчас"
+            } else {
+                "Применить расположение"
+            },
+        ),
+        WIDTH => (
+            format!("Ширина: {} DIP", p.width),
+            "Изменить ширину боковой панели",
+        ),
+        DENSITY => (
+            format!(
+                "Плотность: {}",
+                ["обычная", "компактная", "свободная"][p.density.min(2) as usize]
+            ),
+            "Изменить высоту строк",
+        ),
+        THEME => (
+            format!(
+                "Тема: {}",
+                ["тёмная", "светлая", "системная"][p.theme.min(2) as usize]
+            ),
+            "Переключить светлую и тёмную",
+        ),
+        SYSTEM_THEME => (
+            "Системная тема".into(),
+            if p.theme == 2 {
+                "Выбрано сейчас"
+            } else {
+                "Следовать настройкам Windows"
+            },
+        ),
+        ACCENT => (
+            format!("Акцент: {} из 6", p.accent + 1),
+            "Выбрать следующий цвет",
+        ),
+        MOTION => (
+            format!("Меньше движения: {}", toggle(p.reduced_motion)),
+            "Изменить предпочтение для эффектов",
+        ),
+        EXPORT => (
+            "Экспорт оформления".into(),
+            "Новый локальный JSON без ссылок",
+        ),
+        RESET_DESIGN => (name.into(), "Вернуть исходный вид интерфейса"),
+        MODE | RESET_MODE | CUSTOM | CUSTOM_TWO | CUSTOM_THREE => (
+            name.trim_end_matches('¹').into(),
+            if (cmd == RESET_MODE && mode == "Balanced")
+                || (cmd == MODE && mode == "Office Lite")
+                || (a.custom
+                    && ((cmd == CUSTOM && a.custom_warm == 1)
+                        || (cmd == CUSTOM_TWO && a.custom_warm == 2)
+                        || (cmd == CUSTOM_THREE && a.custom_warm == 3)))
+            {
+                "Выбрано сейчас"
+            } else {
+                "Изменить бюджет локальных карточек"
+            },
+        ),
+        STATS => (name.into(), "Посмотреть реальные измерения"),
+        PROFILE => (name.into(), "Открыть отдельное окно профиля"),
+        READER => (name.into(), "Открыть справку без сети"),
+        _ => return name.to_owned(),
+    };
+    format!("{heading}\n{description}")
+}
+pub fn empty_rows() -> bool {
+    ITEMS.with_borrow(Vec::is_empty)
 }
 fn row_title(t: &Tab) -> String {
     let s = if !t.title.is_empty() {
@@ -293,7 +434,13 @@ pub unsafe fn refresh(a: &App) {
         Page::Settings => settings_detail(a),
         Page::Bookmarks | Page::History | Page::Tabs => {
             if ITEMS.with_borrow(|v| v.is_empty()) {
-                "Совпадений нет. Поиск выполняется только в этом окне.".into()
+                if !text(GetDlgItem(h, SEARCH as i32)).is_empty() {
+                    "Ничего не найдено. Измените или очистите фильтр.".into()
+                } else if a.native.page == Page::Bookmarks {
+                    "Пока нет закладок. Откройте сайт и выберите «Добавить закладку» в меню.".into()
+                } else {
+                    "Пока нет записей. Откройте сайт через адресную строку (Ctrl+L).".into()
+                }
             } else {
                 "Выбери строку и нажми Enter, чтобы открыть. Поиск не отправляется в сеть.".into()
             }
@@ -301,14 +448,32 @@ pub unsafe fn refresh(a: &App) {
         _ => String::new(),
     };
     label(GetDlgItem(h, REPORT as i32), &hint);
-    for (i, (_, name)) in actions(a).iter().enumerate() {
-        label(GetDlgItem(h, (ACTION + i) as i32), name);
+    for (i, (cmd, name)) in actions(a).iter().enumerate() {
+        let title = if a.native.page == Page::Settings {
+            setting_row(a, *cmd, name)
+        } else {
+            name.to_string()
+        };
+        label(GetDlgItem(h, (ACTION + i) as i32), &title);
     }
+    label(
+        GetDlgItem(h, SECTION_PICK as i32),
+        &format!("Раздел: {}", section_name(a.native.section)),
+    );
+    label(
+        GetDlgItem(h, DIAG_TOGGLE as i32),
+        if a.native.diagnostics {
+            "Скрыть диагностику"
+        } else {
+            "Показать диагностику"
+        },
+    );
 }
 impl App {
     pub unsafe fn exit_page(&mut self, focus: bool) {
         if self.native.page == Page::Resources {
             metrics::cancel();
+            self.native.diagnostics = false;
             self.native.request = self.native.request.wrapping_add(1);
             self.inspecting = false;
         }
@@ -335,7 +500,11 @@ impl App {
         render(self);
         SetFocus(GetDlgItem(
             self.h,
-            if page == Page::Settings {
+            if page == Page::Settings
+                && IsWindowVisible(GetDlgItem(self.h, SECTION_PICK as i32)) != 0
+            {
+                SECTION_PICK as i32
+            } else if page == Page::Settings {
                 (SECTION + self.native.section) as i32
             } else if page == Page::Resources {
                 EXIT_PAGE as i32
@@ -369,6 +538,26 @@ impl App {
         }
         let row = || selected(self.h);
         match c {
+            DIAG_TOGGLE if self.native.page == Page::Resources => {
+                self.native.diagnostics = !self.native.diagnostics;
+            }
+            COPY_REPORT if self.native.page == Page::Resources && self.native.diagnostics => {
+                let edit = GetDlgItem(self.h, REPORT as i32);
+                // The user explicitly requested copying the visible, read-only report.
+                // Do not open or inspect the existing clipboard.
+                if IsWindowVisible(edit) != 0 {
+                    let old = SendMessageW(edit, 0x00b0, 0, 0) as u32;
+                    SendMessageW(edit, 0x00b1, 0, -1);
+                    SendMessageW(edit, WM_COPY, 0, 0);
+                    SendMessageW(edit, 0x00b1, (old & 0xffff) as usize, (old >> 16) as isize);
+                }
+            }
+            SECTION_PICK if self.native.page == Page::Settings => {
+                if let Some(i) = self.choose(&SECTIONS.map(String::from)) {
+                    self.native.section = i;
+                    self.open_page(Page::Settings);
+                }
+            }
             STARTUP => {
                 self.prefs.appearance.startup_list = !self.prefs.appearance.startup_list;
                 self.dirty();

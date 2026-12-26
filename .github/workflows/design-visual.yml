@@ -1,8 +1,8 @@
-name: Native synthetic visual acceptance
+name: Native V0.5 synthetic layout qualification
 on:
   push:
-    branches: [feature/v0.4-native-design]
-    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/design-visual.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'tests/design_v04.py', 'tests/lazy_design_v04.py', 'benchmarks/design_compare.py', 'benchmarks/design_protocol.py']
+    branches: [feature/v0.5-shield-office]
+    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/design-visual.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'tests/toolbar_v05.py', 'tests/design_v04.py', 'tests/lazy_design_v04.py', 'benchmarks/design_compare.py', 'benchmarks/design_protocol.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,11 +22,21 @@ jobs:
           python -m pip install --only-binary=:all: -r tests/requirements.txt
       - id: visual
         run: python tests/design_v04.py
-      - name: Only authorized synthetic PNGs and their safe manifest; no binary, profile or desktop
-        if: ${{ !cancelled() && hashFiles('qa/design-synthetic/manifest.json') != '' }}
+      - if: ${{ !cancelled() }}
+        name: Native hit targets, layout and measured text
+        run: python tests/toolbar_v05.py
+      - if: ${{ !cancelled() }}
+        name: Metadata only from own synthetic window captures; no image artifacts
+        shell: pwsh
+        run: |
+          if (Test-Path qa/design-synthetic/manifest.json) {
+            Write-Output (Get-Content qa/design-synthetic/manifest.json -Raw)
+          } else {throw 'No frame manifest'}
+      - name: Owner-authorized temporary synthetic own-window PNGs and manifest only
+        if: ${{ !cancelled() && steps.visual.outcome == 'success' && hashFiles('qa/design-synthetic/manifest.json') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nexora-v04-synthetic-window
+          name: nexora-v05-synthetic-window
           retention-days: 1
           if-no-files-found: error
           path: |
@@ -41,6 +51,12 @@ jobs:
             qa/design-synthetic/home-light.png
             qa/design-synthetic/web.png
             qa/design-synthetic/small-guide.png
+            qa/design-synthetic/privacy-unknown.png
+            qa/design-synthetic/privacy-off.png
+            qa/design-synthetic/privacy-basic-blocked.png
+            qa/design-synthetic/privacy-origin-exception.png
+            qa/design-synthetic/shield-document.png
+            qa/design-synthetic/downloads-denied.png
             qa/design-synthetic/manifest.json
       - if: ${{ !cancelled() }}
         run: python tests/lazy_design_v04.py

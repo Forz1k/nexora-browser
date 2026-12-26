@@ -35,7 +35,6 @@ pub struct Layout {
     pub toolbar: i32,
     pub status: i32,
     pub count: usize,
-    pub compact: bool,
 }
 pub fn layout(w: i32, h: i32, mode: u8, requested_width: u16, density: u8) -> Layout {
     let w = w.max(0);
@@ -69,8 +68,57 @@ pub fn layout(w: i32, h: i32, mode: u8, requested_width: u16, density: u8) -> La
         toolbar,
         status,
         count,
-        compact: w - side < 820,
     }
+}
+/// Left-to-right slots: Back, Next, Reload, Edit, Go, Site, Mode, Resources, Menu.
+/// A zero width omits a secondary action; its command stays in the native menu.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Toolbar {
+    pub slots: [Box2; 9],
+    pub field: Box2,
+    pub icons: bool,
+}
+pub fn toolbar(g: Layout, w: i32, measured: [i32; 4]) -> Toolbar {
+    let labels = measured.map(|m| m.clamp(1, 200) + 18);
+    let room = (w - g.side - 12).max(0);
+    let gap = 3;
+    let icons = room < labels.iter().sum::<i32>() + 4 * 32 + 8 * gap + 250;
+    let mut widths = [
+        32, 32, 32, 0, 32, labels[0], labels[1], labels[2], labels[3],
+    ];
+    if icons {
+        widths[5..].fill(32);
+        for i in [5, 6, 7] {
+            if room
+                - widths.iter().sum::<i32>()
+                - gap * (widths.iter().filter(|v| **v > 0).count() as i32)
+                < 138
+            {
+                widths[i] = 0;
+            }
+        }
+    }
+    let used = widths.iter().sum::<i32>() + gap * widths.iter().filter(|v| **v > 0).count() as i32;
+    widths[3] = (room - used).max(0);
+    let mut out = Toolbar {
+        icons,
+        ..Toolbar::default()
+    };
+    let mut x = g.side + 6;
+    for (i, width) in widths.into_iter().enumerate() {
+        if width == 0 {
+            continue;
+        }
+        let b = Box2::new(x, g.toolbar, width, g.row);
+        if i == 3 {
+            out.field = b;
+            out.slots[i] = Box2::new(x + 7, b.y + (b.h - 22) / 2, width - 14, 22);
+        } else {
+            out.slots[i] = b;
+        }
+        x += width + gap;
+    }
+    out
 }
 pub fn anchored(start: usize, active: usize, len: usize, count: usize, follow: bool) -> usize {
     let count = count.max(1);
@@ -118,6 +166,53 @@ mod tests {
                                 && r.w >= 0
                                 && r.h >= 0
                         );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn measured_toolbar_contract() {
+        for (wp, hp) in [
+            (1024, 600),
+            (1280, 720),
+            (1366, 768),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            for dpi in [96, 120, 144, 192] {
+                for mode in 0..3 {
+                    for side in [160, 224, 360] {
+                        for density in 0..3 {
+                            let (w, h) = (wp * 96 / dpi, hp * 96 / dpi);
+                            let g = layout(w, h, mode, side, density);
+                            for measured in [[42, 57, 51, 34], [60, 84, 86, 59]] {
+                                let t = toolbar(g, w, measured);
+                                let mut right = g.side;
+                                for (i, b) in t.slots.iter().enumerate() {
+                                    if b.w == 0 {
+                                        assert!([5, 6, 7].contains(&i));
+                                        continue;
+                                    }
+                                    assert!(
+                                        b.x >= right
+                                            && b.x + b.w <= w
+                                            && b.y >= g.toolbar
+                                            && b.y + b.h <= g.status
+                                    );
+                                    right = b.x + b.w;
+                                    if i == 3 {
+                                        assert!(b.w >= 96);
+                                    } else {
+                                        assert!(b.w >= 30 && b.h >= 30);
+                                    }
+                                    if !t.icons && i >= 5 {
+                                        assert!(b.w >= measured[i - 5] + 16);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

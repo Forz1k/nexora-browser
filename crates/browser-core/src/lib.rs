@@ -1,5 +1,6 @@
 //! Platform-independent navigation, lifecycle and storage policy.
 pub mod resource;
+pub mod shield;
 mod storage;
 pub mod watchdog;
 pub use storage::{safe_entry, Appearance, GuideId, Session, TabDescriptor, WriteStatus, Writer};

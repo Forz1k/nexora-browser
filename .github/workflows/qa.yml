@@ -1,9 +1,9 @@
 name: Windows foundation
 on:
   push:
-    branches: [feature/v0.4-native-design]
+    branches: [feature/v0.5-shield-office]
   pull_request:
-    branches: [feature/v0.3-resource-engine]
+    branches: [feature/v0.4-native-design]
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,6 +51,15 @@ jobs:
       - run: cargo run --locked --release -p nexora --example delivery_probe
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
         run: python tests/acceptance.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
+        name: Native Shield controls and loopback network effect
+        run: python tests/shield_windows.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
+        name: Office zoom through native keyboard and rendered document
+        run: python tests/office_zoom_v05.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
+        name: Benign file download denied in both Shield modes
+        run: python tests/download_deny_v05.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
         run: python tests/recovery.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}

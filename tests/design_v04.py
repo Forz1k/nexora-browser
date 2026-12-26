@@ -19,7 +19,8 @@ from PIL import Image, ImageStat
 from native import Browser, c, g, send_bounded, wait
 from inspector_v04 import inspector
 
-NAMES=('home-horizontal','home-vertical','home-collapsed','theme','settings','resource','history','bookmarks','home-light','web','small-guide')
+PROTECTION=('privacy-unknown','privacy-off','privacy-basic-blocked','privacy-origin-exception','shield-document','downloads-denied')
+NAMES=('home-horizontal','home-vertical','home-collapsed','theme','settings','resource','history','bookmarks','home-light','web','small-guide')+PROTECTION
 DEST=Path('qa/design-renders-private')
 PUBLIC=Path('qa/design-synthetic')
 def emit(obj):print('DESIGN_UI '+json.dumps(obj,ensure_ascii=True,allow_nan=False),flush=True)
@@ -41,17 +42,17 @@ def labels(app):
     g.EnumChildWindows(app.h,visit,None)
     return out
 
-def capture(app,name,theme,screen):
+def capture(app,name,theme,screen,*,allowed_uris=()):
     from win32process import GetWindowThreadProcessId
     if name not in NAMES or GetWindowThreadProcessId(app.h)[1]!=app.p.pid or g.GetClassName(app.h)!='NexoraFoundation' or app.p.poll() is not None:
         raise ValueError('capture target must be the owned test browser')
     if not g.IsWindowVisible(app.h) or g.IsIconic(app.h):
         raise ValueError('not visible')
     uri=app.text(14)
-    if uri and not (re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/docs/01',uri) or uri in ('about:blank','nexora://guide','data:text/html','Справка NEXORA')):
+    if uri and uri not in allowed_uris and not (re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/docs/01',uri) or uri in ('about:blank','nexora://guide','data:text/html','Справка NEXORA')):
         raise ValueError('unexpected address, do not export')
     # Never export a local file/user path, host login, profile token or URL query string.
-    if any(re.search(r'(?i)file:|(?:[A-Z]:[\\/])|\\\\|(?:https?://(?!127\.0\.0\.1:|example\.invalid))',s) for s in labels(app)):
+    if any(re.search(r'(?i)file:|(?<![A-Za-z])[A-Z]:[\\/]|\\\\|(?:https?://(?!127\.0\.0\.1:[0-9]+(?:[/\s]|$)|example\.invalid(?:[/\s]|$)))',s) for s in labels(app)):
         raise ValueError('non-fixture content, do not export')
     time.sleep(.15);target=DEST/(name+'.png');app.shot(str(target))
     with Image.open(target) as im:im.verify()
@@ -59,7 +60,7 @@ def capture(app,name,theme,screen):
         if im.format!='PNG' or im.width<400 or im.height<250 or max(ImageStat.Stat(im.convert('RGB')).stddev)<8:raise ValueError('invalid native capture')
         size=list(im.size)
     rec={'name':target.name,'screen':screen,'theme':theme,'pixels':size,'client_px':list(g.GetClientRect(app.h))[2:],
-         'window_dpi':ctypes.windll.user32.GetDpiForWindow(app.h),
+         'window_dpi':ctypes.windll.user32.GetDpiForWindow(app.h), 'outer_rect_px':list(g.GetWindowRect(app.h)),
          'method':'PrintWindow(exact owned NexoraFoundation HWND, PW_RENDERFULLCONTENT)','sha256':hashlib.sha256(target.read_bytes()).hexdigest()}
     emit(dict(event='captured_own_window',**rec));return rec
 
@@ -89,7 +90,7 @@ def main():
                 raise ValueError('capture changed before export')
             shutil.copyfile(src,PUBLIC/name)
         summary={'source':source,'tree':tree,**ident,'kind':'GITHUB_HOSTED_WINDOWS_OWN_HWND_SYNTHETIC_ONLY',
-                 'status':status,'verified_screens':len(captures),'captures':captures,'checks':passed}
+                 'status':status,'verified_screens':len(captures),'captures':[dict(source=source, tree=tree, **ident, **item) for item in captures],'checks':passed}
         (PUBLIC/'manifest.json').write_text(json.dumps(summary,ensure_ascii=True,indent=2),encoding='utf-8')
     def mark(k):passed.append(k);emit({'verified':k})
     guard=psutil.virtual_memory();r.lab.reserve=reserve_bytes(guard.total,guard.available,True)
@@ -117,7 +118,7 @@ def main():
             if 'V03 live=0;' not in data:raise ValueError('controller on native home')
             captures.append(capture(app,'resource','default','resource.center'))
         for cmd,name in ((24,'history'),(23,'bookmarks')):
-            command(app,cmd);wait(lambda:vis(64));captures.append(capture(app,name,'default',name));command(app,63)
+            command(app,cmd);wait(lambda:vis(62) and not vis(64) and 'Пока нет' in app.text(62));captures.append(capture(app,name,'default',name));command(app,63)
         command(app,28);captures.append(capture(app,'home-light','toggled-light','home.horizontal'))
         # Check actual palette difference to prevent a false design pass from only text changing.
         with Image.open(DEST/'home-horizontal.png') as a, Image.open(DEST/'home-light.png') as b:
@@ -193,6 +194,14 @@ def main():
         keys('^w');wait(lambda:r.caption(app,2,2),6)
         keys('^1');wait(lambda:r.caption(app,0,2),6)
         keys('^{TAB}');wait(lambda:r.caption(app,1,2),6);mark('real-foreground-ctrl-L-T-W-1-Tab')
+        app.close();assert app.p.returncode==0;app=None
+        stage='owned-protection-screens';app=Browser()
+        # A new empty ephemeral QA profile; no drawer is photographed from a real profile.
+        from design_protection_v05 import collect
+        def take(name, screen, allowed=()):
+            captures.append(capture(app,name,'default',screen,allowed_uris=allowed))
+        collect(app,take)
+        mark('privacy-confirmed-and-unknown-origins-allow-block-exception-download-denial')
         if len(captures)!=len(NAMES) or {v['name'] for v in captures}!={n+'.png' for n in NAMES}:raise ValueError('wrong capture manifest')
         if len({v['sha256'] for v in captures})!=len(NAMES):raise ValueError('duplicate screen capture')
         app.close();assert app.p.returncode==0;app=None
