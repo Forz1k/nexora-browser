@@ -5,6 +5,10 @@ mod ui;
 use browser_core::{
     address_with, location, safe_entry, Lifecycle, Pressure, Session, State, Writer, MAX_TABS,
 };
+use browser_core::{
+    resource::{Budget, Candidate, Mode},
+    WriteStatus,
+};
 use engine::{Controller, Environment, View};
 use std::{
     cell::RefCell,
@@ -16,9 +20,7 @@ use std::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use ui::*;
-use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2_3, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-};
+use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
 use windows::core::HSTRING;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::{
@@ -42,6 +44,7 @@ enum Event {
     Tick(usize),
     Command(usize),
     SaveError,
+    InspectorReady,
     Sound(Key, bool),
     Environment(u64, Option<Environment>),
     Accelerator(Key, usize),
@@ -102,6 +105,10 @@ struct Tab {
     creating: bool,
     nav: u64,
     view_epoch: u64,
+    reader: bool,
+    flight: Option<(u64, u64, bool)>, // ticket, issued navigation, wake latched until exact completion
+    idle_since: u64,
+    restoring_since: Option<Instant>,
 }
 impl Tab {
     fn new(id: u64, url: String) -> Self {
@@ -118,6 +125,10 @@ impl Tab {
             creating: false,
             nav: 0,
             view_epoch: 0,
+            reader: false,
+            flight: None,
+            idle_since: 0,
+            restoring_since: None,
         }
     }
 }
@@ -129,12 +140,20 @@ struct App {
     serial: u64,
     office: bool,
     pressure: Pressure,
+    budget: Budget,
+    custom: bool,
+    custom_warm: usize,
+    slow_restore: bool,
+    reclaims: u64,
+    clear_waiting: bool,
+    inspecting: bool,
     env: Option<Environment>,
     epoch: u64,
     writer: Option<Writer>,
     prefs: Session,
     guest: bool,
     recent: Vec<String>,
+    session_marks: Vec<String>,
     starting: bool,
     profile: PathBuf,
     note: String,
@@ -175,7 +194,11 @@ impl App {
             let mut s = self.prefs.clone();
             s.office = self.office;
             s.active = self.index;
-            s.urls = self.tabs.iter().map(|t| t.url.clone()).collect();
+            s.urls = self
+                .tabs
+                .iter()
+                .map(|t| location(&t.url).unwrap_or_default())
+                .collect();
             s.pinned = self.tabs.iter().map(|t| t.life.protection.pinned).collect();
             writer.submit(s);
             if writer.error() {
@@ -193,14 +216,22 @@ impl App {
                     && t.life.state == State::Background
                     && v.audio().ok() == Some(false)
                     && i != self.index;
-                if v.show(i == self.index && !minimized, low).is_err() {
-                    self.note = "Управление памятью недоступно".into()
+                let visible = i == self.index
+                    && !minimized
+                    && t.flight.is_none()
+                    && t.life.state != State::Suspended
+                    && t.life.state != State::Failed;
+                if v.visibility(visible).is_err() {
+                    self.note = "Не удалось изменить видимость страницы".into();
+                }
+                if v.hint(!visible && low).is_err() {
+                    self.note = "Подсказка памяти недоступна".into();
                 }
             }
         }
     }
     unsafe fn retry(&mut self, i: usize) {
-        if self.tabs[i].creating || self.tabs[i].url.is_empty() {
+        if self.tabs[i].creating || (self.tabs[i].url.is_empty() && !self.tabs[i].reader) {
             return;
         }
         self.tabs[i].life.transition(State::Restoring);
@@ -228,7 +259,18 @@ impl App {
         let t = &mut self.tabs[i];
         if let Some(v) = &t.view {
             t.life.transition(State::Loading);
-            if v.web.Navigate(&HSTRING::from(&t.url)).is_err() {
+            let result = if t.reader && !self.guest {
+                v.web
+                    .NavigateToString(&HSTRING::from(include_str!("../assets/guide.html")))
+            } else if t.reader {
+                v.web.NavigateToString(&HSTRING::from(
+                    include_str!("../assets/reading-card.html")
+                        .replace("<!--ROWS-->", &"<p>NEXORA reference row.</p>".repeat(4096)),
+                ))
+            } else {
+                v.web.Navigate(&HSTRING::from(&t.url))
+            };
+            if result.is_err() {
                 t.life.transition(State::Failed);
                 self.note = "Не удалось открыть адрес".into();
             }
@@ -242,6 +284,9 @@ impl App {
         }
         self.note.clear();
         if let Some(old) = self.tabs.get_mut(self.index) {
+            if self.index != i {
+                old.idle_since = self.clock.elapsed().as_secs();
+            }
             if old.life.state == State::Active {
                 old.life.transition(State::Background)
             }
@@ -249,12 +294,25 @@ impl App {
         self.index = i;
         self.dirty();
         let t = &mut self.tabs[i];
-        if matches!(t.life.state, State::Suspended | State::Background) {
-            t.life.transition(State::Active)
+        if let Some(op) = t.flight.as_mut() {
+            op.2 = true;
         }
+        if t.life.state == State::Suspended && t.flight.is_none() {
+            if t.view.as_ref().is_some_and(|v| v.resume().is_ok()) {
+                t.life.transition(State::Active);
+            } else {
+                t.life.transition(State::Failed);
+                self.note = "Не удалось возобновить вкладку. F5: повторная загрузка".into();
+            }
+        } else if t.life.state == State::Background && !t.life.pending && t.flight.is_none() {
+            t.life.transition(State::Active);
+        }
+        // A selected pending suspend stays hidden until its exact completion. No optimistic Active.
+
         SetFocus(self.h);
         label(self.edit, &t.url);
         if t.life.state == State::Discarded {
+            t.restoring_since = Some(Instant::now());
             self.retry(i)
         }
         self.policy();
@@ -301,13 +359,26 @@ impl App {
             };
             self.select(n)
         }
+        if !self.starting
+            && !self
+                .tabs
+                .iter()
+                .any(|t| t.creating || t.view.is_some() || t.life.state == State::Restoring)
+            && self.env.take().is_some()
+        {
+            self.epoch += 1;
+        }
         self.dirty()
     }
     unsafe fn sleep(&mut self) {
         let i = self.index;
         let t = &mut self.tabs[i];
         t.life.protection.sound = t.view.as_ref().and_then(|v| v.audio().ok()).unwrap_or(true);
-        if t.life.state != State::Active || t.life.protection.sound || t.life.protection.pinned {
+        if t.flight.is_some()
+            || t.life.state != State::Active
+            || t.life.protection.sound
+            || t.life.protection.pinned
+        {
             self.note = "Сон недоступен. Проверьте загрузку, звук и закрепление".into();
             return;
         }
@@ -350,7 +421,16 @@ impl App {
         }
         self.tabs[i].life.protection.sound =
             self.tabs[i].view.as_ref().and_then(|v| v.audio().ok()) != Some(false);
+        if self.tabs[i].flight.is_some()
+            || !self.tabs[i]
+                .view
+                .as_ref()
+                .is_some_and(|v| v.actually_hidden())
+        {
+            return;
+        }
         if let Some(ticket) = self.tabs[i].life.request_sleep() {
+            self.tabs[i].flight = Some((ticket, self.tabs[i].nav, false));
             if !self.tabs[i]
                 .view
                 .as_ref()
@@ -358,6 +438,134 @@ impl App {
             {
                 emit(self.h, Event::Slept(key, ticket, false))
             }
+        }
+    }
+    fn unsettled() -> bool {
+        QUEUE.with_borrow(|q| {
+            q.iter().any(|e| {
+                !matches!(
+                    e,
+                    Event::Layout | Event::Dpi | Event::Focus | Event::Tick(_)
+                )
+            })
+        })
+    }
+    unsafe fn candidate(&self, i: usize) -> Candidate {
+        let t = &self.tabs[i];
+        Candidate {
+            id: t.id,
+            safe: t.reader,
+            background: i != self.index && t.life.state == State::Background,
+            hidden: t.view.as_ref().is_some_and(|v| v.actually_hidden()),
+            pinned: t.life.protection.pinned,
+            silent: t.view.as_ref().and_then(|v| v.audio().ok()).map(|b| !b),
+            pending: t.creating || t.flight.is_some() || t.life.pending,
+            idle_since: t.idle_since,
+        }
+    }
+    fn mode(&self) -> Mode {
+        if !self.office {
+            Mode::Balanced
+        } else if self.custom {
+            Mode::Custom
+        } else {
+            Mode::Office
+        }
+    }
+    fn warm_limit(&self, total: u64) -> usize {
+        if self.custom && !self.budget.constrained {
+            self.custom_warm
+        } else {
+            self.budget
+                .warm_limit(self.mode(), total, self.slow_restore)
+        }
+    }
+    unsafe fn resource_tick(&mut self) {
+        let Some((total, free, commit)) = metrics::memory() else {
+            return;
+        };
+        let now = self.clock.elapsed().as_secs();
+        self.budget.observe(total, free, commit, now);
+        if !self.office || Self::unsettled() {
+            return;
+        }
+        let limit = self
+            .budget
+            .warm_limit(self.mode(), total, self.slow_restore);
+        let options: Vec<_> = (0..self.tabs.len())
+            .filter(|i| self.tabs[*i].reader && self.tabs[*i].view.is_some())
+            .map(|i| self.candidate(i))
+            .collect();
+        if let Some(i) = self
+            .budget
+            .next(&options, limit, now)
+            .and_then(|id| self.locate(id))
+        {
+            if self.candidate(i).hold().is_none()
+                && !Self::unsettled()
+                && self.release_background(i, true)
+            {
+                self.budget.recorded(now);
+                self.reclaims += 1;
+            }
+        }
+    }
+    unsafe fn release_background(&mut self, i: usize, auto: bool) -> bool {
+        let check = self.candidate(i);
+        if !check.background
+            || !check.hidden
+            || check.pending
+            || check.pinned
+            || check.silent != Some(true)
+            || (auto && !check.safe)
+            || Self::unsettled()
+        {
+            return false;
+        }
+        let t = &mut self.tabs[i];
+        if !t.view.as_ref().is_some_and(|v| v.close_confirmed().is_ok()) {
+            self.note = "WebView2 не подтвердил выгрузку; контроллер сохранён".into();
+            return false;
+        }
+        t.view_epoch += 1;
+        t.nav = 0;
+        t.view = None;
+        t.creating = false;
+        if !t.reader {
+            t.url = location(&t.url).unwrap_or_default();
+            t.title.clear();
+        }
+        t.life.transition(State::Discarded);
+        self.dirty();
+        true
+    }
+    unsafe fn manual_discard(&mut self) {
+        let i = self.index;
+        let k = self.key(i);
+        let n = self.tabs[i].nav;
+        if self.tabs[i].life.state != State::Active
+            || self.tabs[i].life.protection.pinned
+            || self.tabs[i].view.as_ref().and_then(|v| v.audio().ok()) != Some(false)
+        {
+            self.note = "Выгрузка недоступна: вкладка защищена или не готова".into();
+            return;
+        }
+        if MessageBoxW(self.h,wide("Выгрузить вкладку? Несохранённые формы, запросы и состояние приложения могут быть потеряны. Вернётся только адрес без параметров и фрагмента.").as_ptr(),wide("Выгрузка вкладки").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK{return;}
+        if Self::unsettled()
+            || self.matched(k) != Some(self.index)
+            || self.tabs[i].nav != n
+            || self.tabs[i].life.state != State::Active
+        {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.add()
+        } else {
+            self.select(if i == 0 { 1 } else { i - 1 })
+        }
+        if self.matched(k) != Some(i) || self.tabs[i].nav != n || !self.release_background(i, false)
+        {
+            self.note = "Выгрузка отменена: состояние изменилось".into();
         }
     }
     unsafe fn reopen_url(&mut self, url: String) {
@@ -389,6 +597,15 @@ impl App {
     unsafe fn command(&mut self, c: usize) {
         let i = self.index;
         self.note.clear();
+        if self.tabs[i].flight.is_some()
+            && matches!(
+                c,
+                GO | SUBMIT | RELOAD | BACK | NEXT | STOP | REFRESH | SLEEP | DISCARD
+            )
+        {
+            self.note = "Дождитесь завершения операции сна".into();
+            return;
+        }
         match c {
             FIND | START => {
                 SetFocus(self.edit);
@@ -413,6 +630,14 @@ impl App {
                     "Открыть профиль…",
                     "Светлая / тёмная тема",
                     "Очистить закладки оболочки",
+                    "Выгрузить вкладку…",
+                    "Открыть справочную карточку",
+                    "Свой режим: одна тёплая карточка",
+                    "Точная ссылка до выхода…",
+                    "Открыть ссылку этого сеанса…",
+                    "Свой режим: две тёплые карточки",
+                    "Свой режим: три тёплые карточки",
+                    "Сбросить политику: Balanced",
                 ]
                 .map(String::from);
                 if let Some(id) = self.choose(&opts) {
@@ -427,6 +652,14 @@ impl App {
                         PROFILE,
                         THEME,
                         CLEAR_MARKS,
+                        DISCARD,
+                        READER,
+                        CUSTOM,
+                        SESSION_MARK,
+                        SESSION_OPEN,
+                        CUSTOM_TWO,
+                        CUSTOM_THREE,
+                        RESET_MODE,
                     ]
                     .get(id)
                     {
@@ -467,11 +700,36 @@ impl App {
             MARK => {
                 if !self.guest {
                     if let Some(u) = location(&self.current().url) {
+                        if self.current().url != u {
+                            self.note =
+                                "Закладка сохранит только путь, без параметров запроса и фрагмента"
+                                    .into();
+                        }
                         push_url(&mut self.prefs.bookmarks, u);
                         self.dirty()
                     }
                 } else {
                     self.note = "Гость: закладки не сохраняются".into()
+                }
+            }
+            SESSION_MARK => {
+                if let Some(u) = browser_core::checked(&self.current().url) {
+                    if MessageBoxW(self.h,wide("Запомнить полный адрес вместе с параметрами только в памяти этого окна? Он может содержать секрет. Профиль и резервная копия его не получат.").as_ptr(),wide("Временная ссылка").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)==IDOK{push_url(&mut self.session_marks,u.into());self.note="Полный адрес доступен только до закрытия окна".into();}
+                }
+            }
+            SESSION_OPEN => {
+                let names: Vec<_> = self
+                    .session_marks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, u)| format!("{} · {}", i + 1, location(u).unwrap_or_default()))
+                    .collect();
+                if let Some(u) = self
+                    .choose(&names)
+                    .and_then(|i| self.session_marks.get(i))
+                    .cloned()
+                {
+                    self.reopen_url(u);
                 }
             }
             HISTORY | BOOKMARKS => {
@@ -516,9 +774,17 @@ impl App {
                     if c == CLEAR {
                         self.prefs.history.clear()
                     } else {
-                        self.prefs.bookmarks.clear()
+                        self.prefs.bookmarks.clear();
+                        self.session_marks.clear()
                     }
-                    self.save()
+                    self.clear_waiting = self.writer.is_some();
+                    self.save();
+                    self.note = if self.clear_waiting {
+                        "Очистка ожидает записи на диск"
+                    } else {
+                        "Очистка не подтверждена: запись недоступна"
+                    }
+                    .into()
                 }
             }
             ENGINE => {
@@ -559,7 +825,34 @@ impl App {
             REMOVE => self.close(i),
             LEFT => self.select((i + self.tabs.len() - 1) % self.tabs.len()),
             RIGHT => self.select((i + 1) % self.tabs.len()),
+            DISCARD => self.manual_discard(),
+            READER => {
+                if self.tabs.len() < MAX_TABS {
+                    self.add();
+                    let i = self.index;
+                    self.tabs[i].reader = true;
+                    self.navigate(i);
+                }
+            }
+            RESET_MODE => {
+                self.custom = false;
+                self.office = false;
+                self.policy();
+                self.dirty();
+            }
+            CUSTOM | CUSTOM_TWO | CUSTOM_THREE => {
+                self.custom_warm = match c {
+                    CUSTOM_TWO => 2,
+                    CUSTOM_THREE => 3,
+                    _ => 1,
+                };
+                self.office = true;
+                self.custom = true;
+                self.policy();
+                self.dirty();
+            }
             MODE => {
+                self.custom = false;
                 self.office = !self.office;
                 self.policy();
                 self.dirty()
@@ -571,52 +864,31 @@ impl App {
                 self.policy()
             }
             STATS => {
-                let mode = if self.office {
-                    "Office Lite"
-                } else {
-                    "Balanced"
-                };
-                let free = metrics::available()
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| "—".into());
-                let runtime_count = self
-                    .env
-                    .as_ref()
-                    .and_then(|e| engine::process_count(e).ok())
-                    .map_or_else(|| "недоступно".into(), |n| n.to_string());
-                let live = self.tabs.iter().filter(|t| t.view.is_some()).count();
-                let asleep = self
-                    .tabs
-                    .iter()
-                    .filter(|t| t.life.state == State::Suspended)
-                    .count();
-                let cur = self.current();
-                let audio = cur.view.as_ref().and_then(|v| v.audio().ok()).map_or(
-                    "неизвестно",
-                    |b| if b { "активен" } else { "нет" },
-                );
-                let hint = cur
-                    .view
-                    .as_ref()
-                    .map(|v| v.hint_status())
-                    .unwrap_or_else(|| "Нет контроллера".into());
-                let inspect=format!("Вкладка: {:?}; закреплена: {}; звук: {}; запрос сна: {}.\nСостояние редакторов и звонков неизвестно: автовыгрузка запрещена.",cur.life.state,cur.life.protection.pinned,audio,cur.life.pending);
-                let message=format!(
-                    "{}\n\nРежим     {mode}\nКонтроллеры     {live}     •     Сон     {asleep}\nСвободно ОЗУ     {free} МиБ\n\nАвтовыгрузка отключена для защиты данных.\nOffice Lite уменьшает цель памяти фоновых страниц.\nGPU и точная память вкладки недоступны.\n{inspect}\n{hint}\nWebView2 сообщает о {runtime_count} процессах профиля (без Crashpad).",
-                    metrics::snapshot()
-                );
-                MessageBoxW(
-                    self.h,
-                    wide(&message).as_ptr(),
-                    wide("NEXORA   /   Ресурсы").as_ptr(),
-                    MB_OK,
-                );
+                if !self.inspecting {
+                    let hwnd = self.h as usize;
+                    self.inspecting = true;
+                    let pids = self.env.as_ref().and_then(|e| engine::process_ids(e).ok());
+                    if !metrics::request(pids, move || {
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+                        if pid == std::process::id() {
+                            PostMessageW(hwnd as HWND, WM_APP + 3, 0, 0);
+                        }
+                    }) {
+                        self.inspecting = false;
+                        self.note = "Сбор показателей уже выполняется".into();
+                    }
+                }
             }
             SLEEP => self.sleep(),
             GO | SUBMIT => {
                 if let Some(url) = address_with(&text(self.edit), self.prefs.search) {
                     SetFocus(self.h);
-                    if let Some(v) = &self.tabs[i].view {
+                    if self.tabs[i].reader {
+                        // Never turn a safe/locked controller into a controller for a live website.
+                        // Open a separate ordinary tab; its state is unknown by construction.
+                        self.reopen_url(url);
+                    } else if let Some(v) = &self.tabs[i].view {
                         // Keep showing the committed source until SourceChanged.
                         if v.web.Navigate(&HSTRING::from(url)).is_err() {
                             self.note = "Не удалось открыть адрес".into();
@@ -651,23 +923,94 @@ impl App {
             _ => {}
         }
     }
+    unsafe fn inspector(&self) {
+        let mode = if self.office {
+            if self.custom {
+                "Custom"
+            } else {
+                "Office Lite"
+            }
+        } else {
+            "Balanced"
+        };
+        let free = metrics::available()
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "—".into());
+        let runtime_count = self
+            .env
+            .as_ref()
+            .and_then(|e| engine::process_count(e).ok())
+            .map_or_else(|| "недоступно".into(), |n| n.to_string());
+        let live = self.tabs.iter().filter(|t| t.view.is_some()).count();
+        let asleep = self
+            .tabs
+            .iter()
+            .filter(|t| t.life.state == State::Suspended)
+            .count();
+        let cur = self.current();
+        let audio =
+            cur.view
+                .as_ref()
+                .and_then(|v| v.audio().ok())
+                .map_or("неизвестно", |b| {
+                    if b {
+                        "активен"
+                    } else {
+                        "нет"
+                    }
+                });
+        let hint = cur
+            .view
+            .as_ref()
+            .map(|v| v.hint_status())
+            .unwrap_or_else(|| "Нет контроллера".into());
+        let safe = self
+            .tabs
+            .iter()
+            .filter(|t| t.reader && t.view.is_some())
+            .count();
+        let discarded = self
+            .tabs
+            .iter()
+            .filter(|t| t.life.state == State::Discarded)
+            .count();
+        let protected = live - safe;
+        let system = metrics::memory();
+        let limit = self.warm_limit(system.map_or(0, |m| m.0));
+        let mem=system.map_or_else(||"UNAVAILABLE".into(),|(total,free,commit)|format!("Система: всего {total} МиБ, доступно {free}, запас commit {commit}. Мягкий ориентир: {}.",if total<=4608 {"768–1024 МиБ; не лимит"}else{"не откалиброван"}));
+        let inspect=format!("Вкладка: {:?}; закреплена: {}; звук: {}; ожидание сна: {}.\nФон: {} с. Блокировка: {}.",cur.life.state,cur.life.protection.pinned,audio,cur.life.pending,self.clock.elapsed().as_secs().saturating_sub(cur.idle_since),self.candidate(self.index).hold().unwrap_or("нет"));
+        let message=format!("{}\n\nРежим: {mode}. Свободно ОЗУ: {free} МиБ.\nV03 live={live}; suspended={asleep}; discarded={discarded}; safe={safe}; protected={protected}; warm_limit={limit}; reclaims={}\n\nАвтовыгрузка: только встроенные неизменяемые карточки. Сайты защищены: редактирование и звонки неизвестны.\n{inspect}\n{hint}\n{mem}\nПроцессы профиля (SDK): {runtime_count}.",metrics::snapshot(),self.reclaims);
+        MessageBoxW(
+            self.h,
+            wide(&message).as_ptr(),
+            wide("NEXORA   /   Ресурсы").as_ptr(),
+            MB_OK,
+        );
+    }
     unsafe fn event(&mut self, e: Event) {
         match e {
+            Event::InspectorReady => {
+                if !self.inspecting {
+                    return;
+                }
+                self.inspecting = false;
+                self.inspector();
+            }
             Event::Command(c) => self.command(c),
             Event::Sound(k, playing) => {
                 if let Some(i) = self.matched(k) {
                     let t = &mut self.tabs[i];
                     t.life.protection.sound = playing;
-                    if playing && (t.life.pending || t.life.state == State::Suspended) {
-                        let resumed = t.view.as_ref().is_some_and(|v| {
-                            v.web
-                                .cast::<ICoreWebView2_3>()
-                                .and_then(|w| w.Resume())
-                                .is_ok()
-                        });
+                    if playing {
+                        if let Some(op) = t.flight.as_mut() {
+                            op.2 = true;
+                        }
+                    }
+                    if playing && t.life.state == State::Suspended {
+                        let resumed = t.view.as_ref().is_some_and(|v| v.resume().is_ok());
                         t.life.transition(if !resumed {
                             State::Failed
-                        } else if i == self.index {
+                        } else if i == self.index && t.flight.is_none() {
                             State::Active
                         } else {
                             State::Background
@@ -690,6 +1033,27 @@ impl App {
                 return;
             }
             Event::Tick(2) => {
+                if self.clear_waiting {
+                    match self.writer.as_ref().map(Writer::status) {
+                        Some(WriteStatus::Stored) => {
+                            self.clear_waiting = false;
+                            self.note = "Очистка подтверждена: снимок записан".into();
+                            render(self);
+                        }
+                        Some(WriteStatus::Failed) | None => {
+                            self.clear_waiting = false;
+                            self.note = "Очистка на диске не подтверждена".into();
+                            render(self);
+                        }
+                        _ => (),
+                    }
+                }
+                let old = self.reclaims;
+                self.resource_tick();
+                if old != self.reclaims {
+                    render(self);
+                }
+
                 {
                     if self.writer.as_ref().is_some_and(Writer::error) {
                         self.note = "Не удалось сохранить сессию; проверьте доступ к диску".into();
@@ -731,15 +1095,15 @@ impl App {
                         return;
                     }
                     self.tabs[i].creating = false;
-                    if let Some(v) =
-                        c.and_then(|ctrl| match engine::attach(self.hwnd(), id, ctrl.clone()) {
+                    if let Some(v) = c.and_then(|ctrl| {
+                        match engine::attach(self.hwnd(), id, ctrl.clone(), self.tabs[i].reader) {
                             Ok(v) => Some(v),
                             Err(_) => {
                                 let _ = ctrl.Close();
                                 None
                             }
-                        })
-                    {
+                        }
+                    }) {
                         self.tabs[i].view = Some(v);
                         self.policy();
                         self.navigate(i)
@@ -755,6 +1119,9 @@ impl App {
                 if let Some(i) = self.matched(id) {
                     if n < self.tabs[i].nav {
                         return;
+                    }
+                    if let Some(op) = self.tabs[i].flight.as_mut() {
+                        op.2 = true;
                     }
                     self.tabs[i].nav = n;
                     self.tabs[i].life.transition(State::Loading);
@@ -776,10 +1143,11 @@ impl App {
             }
             Event::Done(id, n, ok) => {
                 if let Some(i) = self.matched(id) {
-                    if self.tabs[i].nav == n {
+                    if self.tabs[i].nav == n && self.tabs[i].life.state == State::Loading {
+                        let foreground = i == self.index && self.tabs[i].flight.is_none();
                         self.tabs[i].life.transition(if !ok {
                             State::Failed
-                        } else if i == self.index {
+                        } else if foreground {
                             State::Active
                         } else {
                             State::Background
@@ -788,6 +1156,9 @@ impl App {
                             self.note = "Страница не загружена. Проверьте адрес и соединение".into()
                         }
                         if ok {
+                            if let Some(start) = self.tabs[i].restoring_since.take() {
+                                self.slow_restore = start.elapsed() > Duration::from_secs(2);
+                            }
                             if !self.guest {
                                 if let Some(u) = location(&self.tabs[i].url) {
                                     push_url(&mut self.prefs.history, u)
@@ -795,6 +1166,7 @@ impl App {
                             }
                             self.dirty()
                         }
+                        self.policy();
                     }
                 }
             }
@@ -821,25 +1193,53 @@ impl App {
                         self.tabs[i].life.transition(State::Failed);
                         self.tabs[i].view_epoch += 1;
                         self.tabs[i].nav = 0;
+                        self.tabs[i].flight = None;
                     }
                 }
                 self.note = "Сбой WebView2. Нажмите F5 для повторной загрузки".into()
             }
             Event::Slept(id, ticket, ok) => {
                 if let Some(i) = self.matched(id) {
-                    let was_current =
-                        self.tabs[i].life.pending && self.tabs[i].life.generation == ticket;
-                    if !self.tabs[i].life.finish_sleep(ticket, ok) {
-                        if (ok || was_current)
-                            && self.tabs[i].life.state != State::Suspended
-                            && !self.tabs[i].life.pending
+                    let Some((issued, nav, latched)) = self.tabs[i].flight else {
+                        return;
+                    };
+                    if issued != ticket {
+                        return;
+                    } // exact outstanding COM request; no newer operation can be disturbed
+                    self.tabs[i].flight = None;
+                    let exact = self.tabs[i].life.pending
+                        && self.tabs[i].life.generation == ticket
+                        && self.tabs[i].nav == nav;
+                    let active = i == self.index;
+                    let wake = !exact
+                        || latched
+                        || active
+                        || self.tabs[i].life.protection.pinned
+                        || self.tabs[i].view.as_ref().and_then(|v| v.audio().ok()) != Some(false);
+                    let confirmed = ok
+                        && self.tabs[i].view.as_ref().and_then(|v| v.suspended().ok())
+                            == Some(true);
+                    let slept = exact && self.tabs[i].life.finish_sleep(ticket, confirmed);
+                    if wake {
+                        let resumed = self.tabs[i]
+                            .view
+                            .as_ref()
+                            .is_some_and(|v| v.resume().is_ok());
+                        if !resumed {
+                            self.tabs[i].life.transition(State::Failed);
+                            self.note = "Возобновление не подтверждено; повторите F5".into();
+                        } else if exact || (active && self.tabs[i].life.state == State::Background)
                         {
-                            if let Some(v) = &self.tabs[i].view {
-                                let _ = v.web.cast::<ICoreWebView2_3>().and_then(|v| v.Resume());
-                            }
+                            self.tabs[i].life.transition(if active {
+                                State::Active
+                            } else {
+                                State::Background
+                            });
                         }
-                        self.note = "Сон отменён или недоступен".into()
+                    } else if !slept {
+                        self.note = "Сон отменён или не подтверждён Runtime".into();
                     }
+                    self.policy();
                 }
             }
             Event::Layout => {
@@ -852,7 +1252,6 @@ impl App {
         render(self)
     }
 }
-use windows::core::Interface;
 fn push_url(list: &mut Vec<String>, value: String) {
     list.retain(|s| s != &value);
     list.push(value);
@@ -1061,8 +1460,16 @@ unsafe fn run() {
         prefs: session.clone(),
         guest: qa.is_some(),
         recent: Vec::new(),
+        session_marks: Vec::new(),
         office: session.office,
         pressure: Pressure::default(),
+        custom: false,
+        custom_warm: 1,
+        slow_restore: false,
+        reclaims: 0,
+        budget: Budget::default(),
+        clear_waiting: false,
+        inspecting: false,
         clock: Instant::now(),
         note: load_note.into(),
     };
@@ -1081,7 +1488,7 @@ unsafe fn run() {
     ShowWindow(h, SW_SHOW);
     SetFocus(app.edit);
     render(&app);
-    SetTimer(h, 2, 15000, None);
+    SetTimer(h, 2, 2000, None);
     let mut cleanup_permitted = false;
     let mut msg = MSG::default();
     'outer: while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

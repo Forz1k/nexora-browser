@@ -1,4 +1,6 @@
-# NEXORA Browser 0.1
+# NEXORA Browser 0.3
+
+V0.3: [Resource Engine](specs/003-resource-engine/ADR-001.md) · [Qualification](benchmarks/RESOURCE_LAB.md). Private QA, not release-approved.
 
 [Русский](README.ru.md) · [Architecture](ARCHITECTURE.md) · [Threat model](docs/threat-model.md) · [Test protocol](benchmarks/README.md)
 

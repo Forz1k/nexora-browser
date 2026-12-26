@@ -1,3 +1,6 @@
+# 0.3 · private qualification
+Guarded automatic release of native-authored immutable tabs, explicit confirmed manual discard, real HRESULT-aware suspend/resume and privacy-safe transient links. Atomic clear outcomes, off-STA process snapshots and matched multi-tab lab. No client certification or general site savings claim.
+
 # Changes
 
 ## 0.1.0 • Engineering branch, unreleased

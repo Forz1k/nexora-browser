@@ -13,11 +13,16 @@ pub struct View {
     pub web: ICoreWebView2,
     requested_low: std::cell::Cell<bool>,
     audio_observed: bool,
+    pub visible: std::cell::Cell<Option<bool>>,
+    hint_attempt: std::cell::Cell<Option<(bool, windows::core::HRESULT)>>,
+    closed: std::cell::Cell<bool>,
 }
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.ctrl.Close();
+            if !self.closed.get() {
+                let _ = self.ctrl.Close();
+            }
         }
     }
 }
@@ -90,9 +95,17 @@ pub unsafe fn create(hwnd: HWND, env: &Environment, id: Key) -> Result<()> {
     )
 }
 
-pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
+pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller, reader: bool) -> Result<View> {
     let web = ctrl.CoreWebView2()?;
     let settings = web.Settings()?;
+    if reader {
+        settings.SetIsScriptEnabled(false)?;
+        let mut scripts = BOOL(1);
+        settings.IsScriptEnabled(&mut scripts)?;
+        if scripts.as_bool() {
+            return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+        }
+    }
     settings.SetIsWebMessageEnabled(false)?;
     settings.SetAreHostObjectsAllowed(false)?;
     let mut messages = BOOL(1);
@@ -156,7 +169,14 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
                 let mut uri = PWSTR::null();
-                if a.Uri(&mut uri).is_err() || browser_core::checked(&take_pwstr(uri)).is_none() {
+                let url = a.Uri(&mut uri).ok().map(|_| take_pwstr(uri));
+                if !url.as_deref().is_some_and(|s| {
+                    if reader {
+                        s == "about:blank"
+                    } else {
+                        browser_core::checked(s).is_some()
+                    }
+                }) {
                     a.SetCancel(true)?;
                     emit(hwnd.0, Event::Notice(id, "Схема или адрес запрещены"));
                 } else {
@@ -174,7 +194,8 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
                 let mut p = PWSTR::null();
-                if a.Uri(&mut p).is_err() || !browser_core::frame_allowed(&take_pwstr(p)) {
+                if reader || a.Uri(&mut p).is_err() || !browser_core::frame_allowed(&take_pwstr(p))
+                {
                     a.SetCancel(true)?;
                     emit(
                         hwnd.0,
@@ -373,28 +394,67 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
         web,
         requested_low: std::cell::Cell::new(false),
         audio_observed,
+        visible: Default::default(),
+        hint_attempt: Default::default(),
+        closed: Default::default(),
     })
 }
 impl View {
-    pub unsafe fn show(&self, show: bool, low: bool) -> Result<()> {
-        self.requested_low.set(!show && low);
-        if show {
-            if let Ok(s) = self.web.cast::<ICoreWebView2_3>() {
-                s.Resume()?;
+    pub unsafe fn visibility(&self, desired: bool) -> Result<()> {
+        if self.visible.get() != Some(desired) {
+            self.ctrl.SetIsVisible(desired)?;
+            self.visible.set(Some(desired));
+        }
+        Ok(())
+    }
+    pub unsafe fn actually_hidden(&self) -> bool {
+        let mut visible = BOOL(1);
+        self.visible.get() == Some(false)
+            && self.ctrl.IsVisible(&mut visible).is_ok()
+            && !visible.as_bool()
+    }
+    pub unsafe fn resume(&self) -> Result<()> {
+        let api = self.web.cast::<ICoreWebView2_3>()?;
+        api.Resume()?;
+        let mut suspended = BOOL(1);
+        api.IsSuspended(&mut suspended)?;
+        if suspended.as_bool() {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        Ok(())
+    }
+    pub unsafe fn close_confirmed(&self) -> Result<()> {
+        self.ctrl.Close()?;
+        self.closed.set(true);
+        Ok(())
+    }
+    pub unsafe fn hint(&self, low: bool) -> Result<()> {
+        self.requested_low.set(low);
+        if let Some((previous, hr)) = self.hint_attempt.get() {
+            if previous == low {
+                return hr.ok();
             }
         }
-        self.ctrl.SetIsVisible(show)?;
-        if let Ok(mem) = self.web.cast::<ICoreWebView2_19>() {
-            mem.SetMemoryUsageTargetLevel(if !show && low {
+        let result = self.web.cast::<ICoreWebView2_19>().and_then(|m| {
+            m.SetMemoryUsageTargetLevel(if low {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
             } else {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
             })
-        } else if low {
-            Err(windows::Win32::Foundation::E_NOINTERFACE.into())
-        } else {
-            Ok(())
-        }
+        });
+        self.hint_attempt.set(Some((
+            low,
+            result
+                .as_ref()
+                .err()
+                .map_or(windows::Win32::Foundation::S_OK, |e| e.code()),
+        )));
+        result
+    }
+    pub unsafe fn suspended(&self) -> Result<bool> {
+        let mut b = BOOL(0);
+        self.web.cast::<ICoreWebView2_3>()?.IsSuspended(&mut b)?;
+        Ok(b.as_bool())
     }
     pub unsafe fn hint_status(&self) -> String {
         let wanted = if self.requested_low.get() {
@@ -446,4 +506,23 @@ pub unsafe fn process_count(env: &Environment) -> Result<u32> {
     let mut n = 0;
     set.Count(&mut n)?;
     Ok(n)
+}
+
+pub unsafe fn process_ids(env: &Environment) -> Result<Vec<u32>> {
+    let infos = env.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()?;
+    let mut count = 0;
+    infos.Count(&mut count)?;
+    if count > 4096 {
+        return Err(windows::Win32::Foundation::E_FAIL.into());
+    }
+    let mut result = Vec::new();
+    for i in 0..count {
+        let info = infos.GetValueAtIndex(i)?;
+        let mut pid = 0;
+        info.ProcessId(&mut pid)?;
+        if pid > 0 {
+            result.push(pid as u32);
+        }
+    }
+    Ok(result)
 }

@@ -1,0 +1,2 @@
+# Convergence and stop conditions
+A missing renderer/control/job or incomplete traces are not a pass. Preserve failing runs and packet manifests. Guarding user data outranks a 20% memory target. Keep the exact tested MSVC binary identity distinct from any delivered GNU package; do not transfer the result between builds. Do not write to personal devices, public release assets or main. Physical and peer gates remain separate. Consult the private QA archive for timestamped results and dispositions.
