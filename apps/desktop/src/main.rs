@@ -1,13 +1,19 @@
 #![windows_subsystem = "windows"]
+mod design;
+mod panels;
+use panels::*;
 mod engine;
 mod metrics;
+#[cfg(test)]
+mod test_gate;
 mod ui;
+use browser_core::watchdog::{Flight, Phase, CREATE_MS};
 use browser_core::{
     address_with, location, safe_entry, Lifecycle, Pressure, Session, State, Writer, MAX_TABS,
 };
 use browser_core::{
     resource::{Budget, Candidate, Mode},
-    WriteStatus,
+    TabDescriptor, WriteStatus,
 };
 use engine::{Controller, Environment, View};
 use std::{
@@ -44,7 +50,8 @@ enum Event {
     Tick(usize),
     Command(usize),
     SaveError,
-    InspectorReady,
+    ExportResult(bool),
+    InspectorReady(u32),
     Sound(Key, bool),
     Environment(u64, Option<Environment>),
     Accelerator(Key, usize),
@@ -59,6 +66,11 @@ enum Event {
 }
 thread_local! {static QUEUE:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn emit(h: HWND, e: Event) {
+    #[cfg(test)]
+    let e = match test_gate::filter(e) {
+        Some(e) => e,
+        None => return,
+    };
     QUEUE.with_borrow_mut(|q| q.push_back(e));
     unsafe {
         PostMessageW(h, WM_APP + 1, 0, 0);
@@ -67,6 +79,7 @@ fn emit(h: HWND, e: Event) {
 fn shortcut(k: u32, ctrl: bool, alt: bool, shift: bool) -> Option<usize> {
     if ctrl {
         return match k {
+            49..=57 => Some(SHORTCUT_TAB + (k - 49) as usize),
             76 => Some(FIND),
             84 if shift => Some(REOPEN),
             84 => Some(ADD),
@@ -106,7 +119,8 @@ struct Tab {
     nav: u64,
     view_epoch: u64,
     reader: bool,
-    flight: Option<(u64, u64, bool)>, // ticket, issued navigation, wake latched until exact completion
+    flight: Option<Flight>,
+    create_until: u64,
     idle_since: u64,
     restoring_since: Option<Instant>,
 }
@@ -127,6 +141,7 @@ impl Tab {
             view_epoch: 0,
             reader: false,
             flight: None,
+            create_until: 0,
             idle_since: 0,
             restoring_since: None,
         }
@@ -134,6 +149,7 @@ impl Tab {
 }
 struct App {
     h: HWND,
+    native: Native,
     edit: HWND,
     tabs: Vec<Tab>,
     index: usize,
@@ -156,16 +172,29 @@ struct App {
     session_marks: Vec<String>,
     lab_cards: bool,
     starting: bool,
+    start_until: u64,
     profile: PathBuf,
     note: String,
     clock: Instant,
 }
 impl App {
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
     fn current(&self) -> &Tab {
         &self.tabs[self.index]
     }
     fn offset(&self) -> usize {
-        self.index / TABS * TABS
+        let g = unsafe { ui::geometry(self) };
+        let n = design::anchored(
+            self.native.first.get(),
+            self.index,
+            self.tabs.len(),
+            g.count,
+            self.native.follow.get(),
+        );
+        self.native.first.set(n);
+        n
     }
     fn locate(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
@@ -195,10 +224,12 @@ impl App {
             let mut s = self.prefs.clone();
             s.office = self.office;
             s.active = self.index;
-            s.urls = self
+            s.custom = self.custom;
+            s.warm = self.custom_warm as u8;
+            s.tabs = self
                 .tabs
                 .iter()
-                .map(|t| location(&t.url).unwrap_or_default())
+                .map(|t| TabDescriptor::from_live(t.reader, &t.url))
                 .collect();
             s.pinned = self.tabs.iter().map(|t| t.life.protection.pinned).collect();
             writer.submit(s);
@@ -218,8 +249,9 @@ impl App {
                     && v.audio().ok() == Some(false)
                     && i != self.index;
                 let visible = i == self.index
+                    && self.native.page == Page::Document
                     && !minimized
-                    && t.flight.is_none()
+                    && !t.flight.is_some_and(|op| op.blocks_display())
                     && t.life.state != State::Suspended
                     && t.life.state != State::Failed;
                 if v.visibility(visible).is_err() {
@@ -238,12 +270,14 @@ impl App {
         self.tabs[i].life.transition(State::Restoring);
         if let Some(env) = &self.env {
             self.tabs[i].creating = true;
+            self.tabs[i].create_until = self.now_ms().saturating_add(CREATE_MS);
             self.tabs[i].view_epoch += 1;
             if engine::create(self.hwnd(), env, self.key(i)).is_err() {
                 emit(self.h, Event::Ready(self.key(i), None))
             }
         } else if !self.starting {
             self.starting = true;
+            self.start_until = self.now_ms().saturating_add(CREATE_MS);
             self.epoch += 1;
             if engine::start(
                 self.hwnd(),
@@ -277,6 +311,10 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
+        if self.native.page != Page::Document {
+            self.exit_page(false);
+        }
+        self.native.follow.set(true);
         self.note.clear();
         if let Some(old) = self.tabs.get_mut(self.index) {
             if self.index != i {
@@ -290,19 +328,31 @@ impl App {
         self.dirty();
         let t = &mut self.tabs[i];
         if let Some(op) = t.flight.as_mut() {
-            op.2 = true;
+            op.wake = true;
+            self.note = match op.phase {
+                Phase::Waiting => "Ожидание сна: Esc отменить ожидание, F5 проверить вкладку.",
+                Phase::Unproven => "Сон не подтверждён: F5 проверить состояние; вкладка сохранена.",
+                Phase::GuardedAwake => {
+                    "Вкладка активна; повторный сон заблокирован до ответа WebView2."
+                }
+            }
+            .into();
         }
         if t.life.state == State::Suspended && t.flight.is_none() {
             if t.view.as_ref().is_some_and(|v| v.resume().is_ok()) {
                 t.life.transition(State::Active);
             } else {
                 t.life.transition(State::Failed);
-                self.note = "Не удалось возобновить вкладку. F5: повторная загрузка".into();
+                t.flight = Some(Flight::settled_failure(t.life.generation, t.nav));
+                self.note = "Пробуждение не подтверждено. F5: проверить без перезагрузки".into();
             }
-        } else if t.life.state == State::Background && !t.life.pending && t.flight.is_none() {
+        } else if t.life.state == State::Background
+            && !t.life.pending
+            && !t.flight.is_some_and(|op| op.blocks_display())
+        {
             t.life.transition(State::Active);
         }
-        // A selected pending suspend stays hidden until its exact completion. No optimistic Active.
+        // Foreground is made visible only after verified awake state or exact completion.
 
         SetFocus(self.h);
         label(self.edit, &t.url);
@@ -425,7 +475,7 @@ impl App {
             return;
         }
         if let Some(ticket) = self.tabs[i].life.request_sleep() {
-            self.tabs[i].flight = Some((ticket, self.tabs[i].nav, false));
+            self.tabs[i].flight = Some(Flight::new(ticket, self.tabs[i].nav, self.now_ms()));
             if !self.tabs[i]
                 .view
                 .as_ref()
@@ -474,6 +524,114 @@ impl App {
             self.budget
                 .warm_limit(self.mode(), total, self.slow_restore)
         }
+    }
+    /// Reconcile the existing controller. Timeout/Cancel is not permission to reload.
+    unsafe fn reconcile_suspend(&mut self, i: usize) -> bool {
+        if self.tabs[i].flight.is_none() {
+            return false;
+        }
+        let awake = self.tabs[i]
+            .view
+            .as_ref()
+            .is_some_and(|v| v.suspended() == Ok(false) || v.resume().is_ok());
+        let t = &mut self.tabs[i];
+        let op = t.flight.as_mut().expect("checked outstanding ticket");
+        let prior = op.phase;
+        op.recovery(awake);
+        if !awake {
+            t.life.transition(State::Failed);
+        } else if matches!(
+            t.life.state,
+            State::Suspended | State::Background | State::Active
+        ) || (t.life.state == State::Failed && prior == Phase::Unproven)
+        {
+            t.life.transition(if i == self.index {
+                State::Active
+            } else {
+                State::Background
+            });
+        }
+        let finished = awake && op.completed;
+        if finished {
+            t.flight = None;
+        }
+        if i == self.index {
+            self.note=if finished{"Вкладка разбужена без перезагрузки."}else if awake{"Вкладка разбужена без перезагрузки. Новый сон заблокирован до ответа WebView2."}
+            else {"Состояние вкладки неизвестно. F5: проверить снова; Esc: повторить без перезагрузки."}.into();
+        }
+        self.policy();
+        awake
+    }
+    unsafe fn watchdog(&mut self) {
+        let now = self.now_ms();
+        let mut changed = false;
+        if self.starting && now >= self.start_until {
+            self.starting = false;
+            self.epoch += 1;
+            for t in &mut self.tabs {
+                if t.life.state == State::Restoring && t.view.is_none() {
+                    t.life.transition(State::Failed);
+                }
+            }
+            self.note = "WebView2 не ответил при запуске среды. F5: повторить.".into();
+            changed = true;
+        }
+        for i in 0..self.tabs.len() {
+            let t = &mut self.tabs[i];
+            if t.creating && now >= t.create_until {
+                t.creating = false;
+                t.view_epoch += 1;
+                t.life.transition(State::Failed);
+                if i == self.index {
+                    self.note = "WebView2 не ответил при создании вкладки. F5: повторить.".into();
+                }
+                changed = true;
+            }
+            if let Some(op) = self.tabs[i].flight {
+                let drift = op.phase == Phase::GuardedAwake
+                    && self.tabs[i].view.as_ref().and_then(|v| v.suspended().ok()) != Some(false);
+                if op.expired(now) || drift {
+                    self.reconcile_suspend(i);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            render(self);
+        }
+    }
+    /// Last resort after a failed SDK reconciliation. No POST, query or fragment replay.
+    unsafe fn offer_recreate(&mut self, i: usize) {
+        let k = self.key(i);
+        let nav = self.tabs[i].nav;
+        let Some(ticket) = self.tabs[i].flight.map(|o| o.ticket) else {
+            return;
+        };
+        if !self.tabs[i].reader && location(&self.tabs[i].url).is_none() {
+            self.note = "Нет безопасного адреса для повторной загрузки. Вкладка сохранена.".into();
+            return;
+        }
+        if MessageBoxW(self.h,wide("WebView2 не подтвердил пробуждение. Закрыть только эту вкладку и открыть её адрес заново без параметров? Формы, черновики и другие данные страницы могут быть потеряны. Отмена сохраняет вкладку.").as_ptr(),wide("Повторная загрузка с потерей состояния").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK{return;}
+        if Self::unsettled()
+            || self.matched(k) != Some(self.index)
+            || self.tabs[i].nav != nav
+            || !self.tabs[i]
+                .flight
+                .is_some_and(|f| f.ticket == ticket && f.phase == Phase::Unproven)
+        {
+            return;
+        }
+        let t = &mut self.tabs[i];
+        if !t.view.as_ref().is_some_and(|v| v.close_confirmed().is_ok()) {
+            self.note = "Закрытие не подтверждено; вкладка сохранена.".into();
+            return;
+        }
+        t.view = None;
+        t.view_epoch += 1;
+        t.nav = 0;
+        t.flight = None;
+        t.url = location(&t.url).unwrap_or_default();
+        self.retry(i);
     }
     unsafe fn resource_tick(&mut self) {
         let Some((total, free, commit)) = metrics::memory() else {
@@ -590,14 +748,56 @@ impl App {
     unsafe fn command(&mut self, c: usize) {
         let i = self.index;
         self.note.clear();
+        if self.tabs[i].life.state == State::Restoring
+            && self.tabs[i].view.is_none()
+            && matches!(c, STOP | REFRESH | RELOAD)
+        {
+            self.tabs[i].creating = false;
+            self.tabs[i].view_epoch += 1;
+            self.tabs[i].life.transition(State::Failed);
+            if self.starting && !self.tabs.iter().any(|t| t.life.state == State::Restoring) {
+                self.starting = false;
+                self.epoch += 1;
+            }
+            self.note = "Ожидание WebView2 отменено; F5: повторить.".into();
+            if c != STOP {
+                self.retry(i);
+            }
+            return;
+        }
         if self.tabs[i].flight.is_some()
             && matches!(
                 c,
                 GO | SUBMIT | RELOAD | BACK | NEXT | STOP | REFRESH | SLEEP | DISCARD
             )
         {
-            self.note = "Дождитесь завершения операции сна".into();
+            if matches!(c, STOP | REFRESH | RELOAD) {
+                let was_unknown = self.tabs[i]
+                    .flight
+                    .is_some_and(|f| f.phase == Phase::Unproven);
+                let awake = self.reconcile_suspend(i);
+                if !awake && was_unknown && c != STOP {
+                    self.offer_recreate(i);
+                }
+                return;
+            }
+            if self.tabs[i].flight.is_some_and(|f| f.blocks_display())
+                || matches!(c, SLEEP | DISCARD)
+            {
+                self.note="Сон WebView2: Esc отменить ожидание, F5 проверить. Новая операция сна не запущена.".into();
+                return;
+            }
+        }
+        if self.panel_command(c) {
             return;
+        }
+        if self.native.page != Page::Document
+            && matches!(
+                c,
+                GO | SUBMIT | BACK | NEXT | REFRESH | RELOAD | STOP | READER | ADD
+            )
+        {
+            self.exit_page(false);
         }
         match c {
             FIND | START => {
@@ -612,82 +812,36 @@ impl App {
                 }
             }
             MENU => {
-                let opts = [
-                    "Все вкладки…",
-                    "Вернуть закрытую вкладку",
-                    "Добавить текущую в закладки",
-                    "Открыть закладки…",
-                    "Открыть историю…",
-                    "Очистить историю оболочки",
-                    "Сменить поисковик…",
-                    "Открыть профиль…",
-                    "Светлая / тёмная тема",
-                    "Очистить закладки оболочки",
-                    "Выгрузить вкладку…",
-                    "Открыть справочную карточку",
-                    "Свой режим: одна тёплая карточка",
-                    "Точная ссылка до выхода…",
-                    "Открыть ссылку этого сеанса…",
-                    "Свой режим: две тёплые карточки",
-                    "Свой режим: три тёплые карточки",
-                    "Сбросить политику: Balanced",
-                ]
-                .map(String::from);
-                if let Some(id) = self.choose(&opts) {
-                    if let Some(cmd) = [
-                        ALL_TABS,
-                        REOPEN,
-                        MARK,
-                        BOOKMARKS,
-                        HISTORY,
-                        CLEAR,
-                        ENGINE,
-                        PROFILE,
-                        THEME,
-                        CLEAR_MARKS,
-                        DISCARD,
-                        READER,
-                        CUSTOM,
-                        SESSION_MARK,
-                        SESSION_OPEN,
-                        CUSTOM_TWO,
-                        CUSTOM_THREE,
-                        RESET_MODE,
-                    ]
-                    .get(id)
-                    {
-                        self.command(*cmd)
+                let menu = [
+                    (SETTINGS, "Настройки"),
+                    (APPEARANCE, "Внешний вид"),
+                    (TAB_SEARCH, "Поиск вкладок"),
+                    (REOPEN, "Вернуть закрытую вкладку"),
+                    (BOOKMARKS, "Закладки"),
+                    (MARK, "Добавить закладку"),
+                    (HISTORY, "История"),
+                    (PROFILE_PAGE, "Профили"),
+                    (STATS, "Центр ресурсов"),
+                    (PIN, "Закрепить / открепить"),
+                    (SLEEP, "Приостановить вкладку…"),
+                    (DISCARD, "Выгрузить вкладку…"),
+                    (READER, "Локальная справка"),
+                    (SESSION_MARK, "Сохранить полную ссылку до выхода…"),
+                    (SESSION_OPEN, "Открыть ссылку сеанса"),
+                    (HORIZONTAL, "Вкладки сверху"),
+                    (VERTICAL, "Вкладки слева"),
+                    (COLLAPSED, "Узкая панель вкладок"),
+                ];
+                let names = menu.map(|(_, s)| s.to_string());
+                if let Some(i) = self.choose(&names) {
+                    if let Some((id, _)) = menu.get(i) {
+                        self.command(*id);
                     }
                 }
             }
             REOPEN => {
                 if let Some(u) = self.recent.pop() {
                     self.reopen_url(u)
-                }
-            }
-            ALL_TABS => {
-                let labels = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        format!(
-                            "{}  {}",
-                            i + 1,
-                            if t.title.is_empty() {
-                                if t.url.is_empty() {
-                                    "Новая вкладка"
-                                } else {
-                                    &t.url
-                                }
-                            } else {
-                                &t.title
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(i) = self.choose(&labels) {
-                    self.select(i)
                 }
             }
             MARK => {
@@ -707,7 +861,7 @@ impl App {
             }
             SESSION_MARK => {
                 if let Some(u) = browser_core::checked(&self.current().url) {
-                    if MessageBoxW(self.h,wide("Запомнить полный адрес вместе с параметрами только в памяти этого окна? Он может содержать секрет. Профиль и резервная копия его не получат.").as_ptr(),wide("Временная ссылка").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)==IDOK{push_url(&mut self.session_marks,u.into());self.note="Полный адрес доступен только до закрытия окна".into();}
+                    if MessageBoxW(self.h,wide(&format!("Полный адрес:\n{}\n\nЗапомнить только в памяти этого окна, до выхода? Параметры могут содержать секреты. Профиль и резервная копия его не получат.",u.as_str())).as_ptr(),wide("Временная ссылка").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)==IDOK{push_url(&mut self.session_marks,u.into());self.note="Полный адрес доступен только до закрытия окна".into();}
                 }
             }
             SESSION_OPEN => {
@@ -725,36 +879,6 @@ impl App {
                     self.reopen_url(u);
                 }
             }
-            HISTORY | BOOKMARKS => {
-                let src = if c == HISTORY {
-                    &self.prefs.history
-                } else {
-                    &self.prefs.bookmarks
-                };
-                let filter = if GetFocus() == self.edit {
-                    let v = text(self.edit);
-                    if v != self.current().url {
-                        v.to_lowercase()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                let options = src
-                    .iter()
-                    .rev()
-                    .filter(|u| u.to_lowercase().contains(&filter))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if options.is_empty() {
-                    self.note = "Список пуст или совпадений нет".into()
-                } else if let Some(i) = self.choose(&options) {
-                    if let Some(u) = options.get(i) {
-                        self.reopen_url(u.clone())
-                    }
-                }
-            }
             CLEAR | CLEAR_MARKS => {
                 if MessageBoxW(
                     self.h,
@@ -764,6 +888,7 @@ impl App {
                     MB_OKCANCEL | MB_DEFBUTTON2,
                 ) == IDOK
                 {
+                    self.native.undo = None;
                     if c == CLEAR {
                         self.prefs.history.clear()
                     } else {
@@ -787,13 +912,15 @@ impl App {
                 }
             }
             THEME => {
-                self.prefs.light = !self.prefs.light;
+                self.prefs.light = !ui::is_light();
+                self.prefs.appearance.theme = u8::from(self.prefs.light);
                 ui::set_light(self.prefs.light);
                 let dark = i32::from(!self.prefs.light);
                 DwmSetWindowAttribute(self.h, 20, (&dark as *const i32).cast(), 4);
                 self.dirty();
             }
             PROFILE => {
+                if self.tabs.iter().any(|t|t.view.is_some()) && MessageBoxW(self.h,wide("Открыть отдельное окно другого профиля? Активные вкладки останутся в этом окне.").as_ptr(),wide("Открытие профиля").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK{return;}
                 if let Some(v) = self.choose(
                     &["Основной", "Рабочий", "Личный", "Гостевой (временный)"].map(String::from),
                 ) {
@@ -853,26 +980,15 @@ impl App {
             PIN => {
                 let p = &mut self.tabs[i].life.protection;
                 p.pinned = !p.pinned;
+                if p.pinned {
+                    if let Some(f) = &mut self.tabs[i].flight {
+                        f.wake = true;
+                    }
+                }
                 self.dirty();
                 self.policy()
             }
-            STATS => {
-                if !self.inspecting {
-                    let hwnd = self.h as usize;
-                    self.inspecting = true;
-                    let pids = self.env.as_ref().and_then(|e| engine::process_ids(e).ok());
-                    if !metrics::request(pids, move || {
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(hwnd as HWND, &mut pid);
-                        if pid == std::process::id() {
-                            PostMessageW(hwnd as HWND, WM_APP + 3, 0, 0);
-                        }
-                    }) {
-                        self.inspecting = false;
-                        self.note = "Сбор показателей уже выполняется".into();
-                    }
-                }
-            }
+            STATS => self.resources(),
             SLEEP => self.sleep(),
             GO | SUBMIT => {
                 if let Some(url) = address_with(&text(self.edit), self.prefs.search) {
@@ -917,12 +1033,12 @@ impl App {
                     self.retry(i)
                 }
             }
-            CLOSE.. => self.close(self.offset() + c - CLOSE),
-            TAB.. => self.select(self.offset() + c - TAB),
+            n if (CLOSE..CLOSE + TABS).contains(&n) => self.close(self.offset() + n - CLOSE),
+            n if (TAB..TAB + TABS).contains(&n) => self.select(self.offset() + n - TAB),
             _ => {}
         }
     }
-    unsafe fn inspector(&self) {
+    unsafe fn inspector(&self) -> String {
         let mode = if self.office {
             if self.custom {
                 "Custom"
@@ -979,21 +1095,23 @@ impl App {
         let mem=system.map_or_else(||"UNAVAILABLE".into(),|(total,free,commit)|format!("Система: всего {total} МиБ, доступно {free}, запас commit {commit}. Мягкий ориентир: {}.",if total<=4608 {"768–1024 МиБ; не лимит"}else{"не откалиброван"}));
         let inspect=format!("Вкладка: {:?}; закреплена: {}; звук: {}; ожидание сна: {}.\nФон: {} с. Блокировка: {}.",cur.life.state,cur.life.protection.pinned,audio,cur.life.pending,self.clock.elapsed().as_secs().saturating_sub(cur.idle_since),self.candidate(self.index).hold().unwrap_or("нет"));
         let message=format!("{}\n\nРежим: {mode}. Свободно ОЗУ: {free} МиБ.\nV03 live={live}; suspended={asleep}; discarded={discarded}; safe={safe}; protected={protected}; warm_limit={limit}; reclaims={}\n\nАвтовыгрузка: только встроенные неизменяемые карточки. Сайты защищены: редактирование и звонки неизвестны.\n{inspect}\n{hint}\n{mem}\nПроцессы профиля (SDK): {runtime_count}.",metrics::snapshot(),self.reclaims);
-        MessageBoxW(
-            self.h,
-            wide(&message).as_ptr(),
-            wide("NEXORA   /   Ресурсы").as_ptr(),
-            MB_OK,
-        );
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        format!("{}\nЗамер завершён: Unix {stamp}.", message).replace('\n', "\r\n")
     }
     unsafe fn event(&mut self, e: Event) {
         match e {
-            Event::InspectorReady => {
-                if !self.inspecting {
+            Event::InspectorReady(token) => {
+                if !self.inspecting
+                    || self.native.page != Page::Resources
+                    || self.native.request != token
+                {
                     return;
                 }
                 self.inspecting = false;
-                self.inspector();
+                self.native.report = self.inspector();
             }
             Event::Command(c) => self.command(c),
             Event::Sound(k, playing) => {
@@ -1002,11 +1120,15 @@ impl App {
                     t.life.protection.sound = playing;
                     if playing {
                         if let Some(op) = t.flight.as_mut() {
-                            op.2 = true;
+                            op.wake = true;
                         }
                     }
                     if playing && t.life.state == State::Suspended {
                         let resumed = t.view.as_ref().is_some_and(|v| v.resume().is_ok());
+                        if !resumed && t.flight.is_none() {
+                            t.flight = Some(Flight::settled_failure(t.life.generation, t.nav));
+                            self.note = "Возобновление не подтверждено; F5: проверить.".into();
+                        }
                         t.life.transition(if !resumed {
                             State::Failed
                         } else if i == self.index && t.flight.is_none() {
@@ -1017,6 +1139,14 @@ impl App {
                     }
                     self.policy();
                 }
+            }
+            Event::ExportResult(ok) => {
+                self.note = if ok {
+                    "Настройки сохранены в новый JSON"
+                } else {
+                    "Экспорт не выполнен: файл существует или каталог недоступен"
+                }
+                .into();
             }
             Event::SaveError => {
                 self.note = "Не удалось сохранить сессию. Проверьте доступ к диску".into()
@@ -1032,6 +1162,7 @@ impl App {
                 return;
             }
             Event::Tick(2) => {
+                self.watchdog();
                 if self.clear_waiting {
                     match self.writer.as_ref().map(Writer::status) {
                         Some(WriteStatus::Stored) => {
@@ -1127,7 +1258,7 @@ impl App {
                         return;
                     }
                     if let Some(op) = self.tabs[i].flight.as_mut() {
-                        op.2 = true;
+                        op.wake = true;
                     }
                     self.tabs[i].nav = n;
                     self.tabs[i].life.transition(State::Loading);
@@ -1150,7 +1281,8 @@ impl App {
             Event::Done(id, n, ok) => {
                 if let Some(i) = self.matched(id) {
                     if self.tabs[i].nav == n && self.tabs[i].life.state == State::Loading {
-                        let foreground = i == self.index && self.tabs[i].flight.is_none();
+                        let foreground = i == self.index
+                            && !self.tabs[i].flight.is_some_and(|f| f.blocks_display());
                         self.tabs[i].life.transition(if !ok {
                             State::Failed
                         } else if foreground {
@@ -1206,19 +1338,19 @@ impl App {
             }
             Event::Slept(id, ticket, ok) => {
                 if let Some(i) = self.matched(id) {
-                    let Some((issued, nav, latched)) = self.tabs[i].flight else {
+                    let Some(op) = self.tabs[i].flight else {
                         return;
                     };
-                    if issued != ticket {
+                    if !op.accepts(ticket) {
                         return;
                     } // exact outstanding COM request; no newer operation can be disturbed
                     self.tabs[i].flight = None;
                     let exact = self.tabs[i].life.pending
                         && self.tabs[i].life.generation == ticket
-                        && self.tabs[i].nav == nav;
+                        && self.tabs[i].nav == op.nav;
                     let active = i == self.index;
                     let wake = !exact
-                        || latched
+                        || op.wake
                         || active
                         || self.tabs[i].life.protection.pinned
                         || self.tabs[i].view.as_ref().and_then(|v| v.audio().ok()) != Some(false);
@@ -1235,8 +1367,15 @@ impl App {
                             .is_some_and(|v| v.resume().is_ok());
                         if !resumed {
                             self.tabs[i].life.transition(State::Failed);
-                            self.note = "Возобновление не подтверждено; повторите F5".into();
-                        } else if exact || (active && self.tabs[i].life.state == State::Background)
+                            self.tabs[i].flight =
+                                Some(Flight::settled_failure(ticket, self.tabs[i].nav));
+                            self.note =
+                                "Возобновление не подтверждено. F5: проверить без перезагрузки"
+                                    .into();
+                        } else if exact
+                            || (op.phase == Phase::Unproven
+                                && self.tabs[i].life.state == State::Failed)
+                            || (active && self.tabs[i].life.state == State::Background)
                         {
                             self.tabs[i].life.transition(if active {
                                 State::Active
@@ -1324,12 +1463,11 @@ fn main() {
             return;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        run();
+        run(std::env::args().skip(1).collect());
         CoUninitialize();
     }
 }
-unsafe fn run() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+unsafe fn run(args: Vec<String>) {
     let qa = args.iter().find_map(|s| {
         if s == "--qa" {
             Some("")
@@ -1456,6 +1594,7 @@ unsafe fn run() {
     let mut f = edit_font(h, null_mut());
     let mut app = App {
         h,
+        native: Native::default(),
         edit: GetDlgItem(h, ADDRESS as i32),
         tabs: vec![Tab::new(1, String::new())],
         index: 0,
@@ -1463,6 +1602,7 @@ unsafe fn run() {
         profile: profile.clone(),
         env: None,
         starting: false,
+        start_until: 0,
         epoch: 0,
         writer,
         prefs: session.clone(),
@@ -1472,8 +1612,8 @@ unsafe fn run() {
         lab_cards: qa.is_some_and(|s| !s.is_empty()),
         office: session.office,
         pressure: Pressure::default(),
-        custom: false,
-        custom_warm: 1,
+        custom: session.office && session.custom,
+        custom_warm: usize::from(session.warm.clamp(1, 3)),
         slow_restore: false,
         reclaims: 0,
         budget: Budget::default(),
@@ -1482,11 +1622,22 @@ unsafe fn run() {
         clock: Instant::now(),
         note: load_note.into(),
     };
-    if !session.urls.is_empty() {
+    if !session.tabs.is_empty() {
         app.tabs.clear();
-        for (i, url) in session.urls.into_iter().enumerate() {
+        for (i, desc) in session.tabs.into_iter().enumerate() {
             let id = app.unique();
-            let mut t = Tab::new(id, url);
+            let reader = matches!(desc, TabDescriptor::Guide { .. });
+            let mut t = Tab::new(
+                id,
+                match desc {
+                    TabDescriptor::Web { url } => url,
+                    _ => String::new(),
+                },
+            );
+            if reader {
+                t.reader = true;
+                t.life.transition(State::Discarded);
+            }
             t.life.protection.pinned = session.pinned.get(i).copied().unwrap_or(false);
             app.tabs.push(t)
         }
@@ -1494,6 +1645,9 @@ unsafe fn run() {
         label(app.edit, &app.current().url);
     }
 
+    if app.current().reader {
+        app.select(app.index);
+    }
     ShowWindow(h, SW_SHOW);
     SetFocus(app.edit);
     render(&app);
@@ -1502,10 +1656,18 @@ unsafe fn run() {
     let mut msg = MSG::default();
     'outer: while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         let key = msg.wParam as u32;
+        if ui::tab_input(&mut app, &msg) {
+            render(&app);
+            continue;
+        }
         let command = if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (msg.hwnd == h || GetParent(msg.hwnd) == h && GetDlgCtrlID(msg.hwnd) > 0)
         {
-            if key == 13 && msg.hwnd == app.edit {
+            if key == 27 && app.native.page != Page::Document {
+                Some(EXIT_PAGE)
+            } else if key == 13 && matches!(GetDlgCtrlID(msg.hwnd) as usize, LIST | SEARCH) {
+                Some(OPEN_ROW)
+            } else if key == 13 && msg.hwnd == app.edit {
                 Some(SUBMIT)
             } else if key == 9
                 && msg.hwnd == app.edit
@@ -1623,6 +1785,21 @@ mod tests {
         assert_ne!(current, Key { view: 2, ..current });
         assert_ne!(current, Key { env: 3, ..current });
         assert_ne!(current, Key { tab: 7, ..current });
+    }
+    #[test]
+    #[ignore = "interactive fault harness: run through tests/watchdog_windows.py on disposable hosted Windows"]
+    fn hosted_callbacks() {
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert!(test_gate::enable());
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            run(vec!["--qa".into()]);
+            CoUninitialize();
+        }
     }
     #[test]
     fn keyboard() {

@@ -195,72 +195,25 @@ def main():
                 wait(lambda: not owned_dlg(app) and app.text(100)==expected,15)
                 record("picker_select" if select else "picker_cancel","PASS: trusted gesture, owned dialog, page observed result")
 
-        # GetWindow/GetDlgItem/EnumChildWindows wrappers in pywin32 can raise
-        # on a zero result (also a normal end-of-list/transient window). Use
-        # explicit, pointer-width Win32 signatures and retain PID+owner checks.
         import re
-        from native import visible
-        user = ctypes.windll.user32
-        owner = user.GetWindow
-        owner.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-        owner.restype = ctypes.c_void_p
-        find = user.FindWindowExW
-        find.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
-        find.restype = ctypes.c_void_p
-
-        def find_resources():
-            for h in visible(app.p.pid, "#32770"):
-                if owner(h, c.GW_OWNER) == app.h and g.GetWindowText(h) == "NEXORA   /   Ресурсы":
-                    return h
-            return None
-
-        def read_resource_body(dlg):
-            if not g.IsWindow(dlg) or find_resources() != dlg:
-                return None
-            labels = []
-            child = None
-            for _ in range(32):
-                child = find(dlg, child, "Static", None)
-                if not child:
-                    break
-                buf = ctypes.create_unicode_buffer(8193)
-                send_bounded(child, c.WM_GETTEXT, len(buf), ctypes.addressof(buf))
-                labels.append(buf.value)
-            val = "\n".join(labels)
-            if "V03 live=" not in val:
-                # UIA may expose an alternative composition. Restrict its
-                # subtree and process, and re-check the modal owner.
-                try:
-                    d = Desktop(backend="uia").window(handle=dlg)
-                    val = "\n".join(w.window_text() for w in d.descendants(control_type="Text")
-                                    if w.process_id()==app.p.pid)
-                except (RuntimeError, ValueError, OSError, AttributeError):
-                    return None
-            return val if "V03 live=" in val and find_resources()==dlg else None
+        from inspector_v04 import inspector
 
         for n in (1, 2):
             stage = "inspector-click-" + str(n)
-            g.PostMessage(app.control(7), c.BM_CLICK, 0, 0)
-            stage = "inspector-dialog-" + str(n)
-            dlg = wait(find_resources,12)
-            stage = "inspector-labels-" + str(n)
-            body = wait(lambda:read_resource_body(dlg),8)
-            stage = "inspector-scopes-" + str(n)
-            # Live rooted scope is mandatory. GPU/per-tab and incomplete rates
-            # remain unavailable rather than becoming synthetic zeros.
-            if (not re.search(r"Дерево NEXORA: [1-9]\d* подтверждено", body)
-                or not re.search(r"оболочка: [0-9]+[.,][0-9]+ МиБ", body)
-                or not all(k in body for k in ("Частная резидентная память:", "Private commit:",
-                    "CPU по всем логическим ядрам:", "I/O чтение/запись (не только диск):",
-                    "Процессы профиля (SDK, отдельно):", "GPU, hard faults и память отдельных вкладок: UNAVAILABLE",
-                    "V03 live=1; suspended=0; discarded=0; safe=0; protected=1;", "Вкладка: Active;"))):
-                raise RuntimeError("inspector missing scoped state or metrics")
+            with inspector(app) as body:
+                stage = "inspector-scopes-" + str(n)
+                # Live rooted scope is mandatory. GPU/per-tab and incomplete rates
+                # remain unavailable rather than becoming synthetic zeros.
+                if (not re.search(r"Дерево NEXORA: [1-9]\d* подтверждено", body)
+                    or not re.search(r"оболочка: [0-9]+[.,][0-9]+ МиБ", body)
+                    or not all(k in body for k in ("Частная резидентная память:", "Private commit:",
+                        "CPU по всем логическим ядрам:", "I/O чтение/запись (не только диск):",
+                        "Процессы профиля (SDK, отдельно):", "GPU, hard faults и память отдельных вкладок: UNAVAILABLE",
+                        "V03 live=1; suspended=0; discarded=0; safe=0; protected=1;", "Вкладка: Active;"))):
+                    raise RuntimeError("inspector missing scoped state or metrics")
             stage = "inspector-close-" + str(n)
-            if find_resources() != dlg:
-                raise RuntimeError("inspection dialog changed before close")
-            g.PostMessage(dlg, c.WM_CLOSE, 0, 0)
-            wait(lambda: not g.IsWindow(dlg) and app.text(100) == "Fixture selected", 8)
-            record("inspector_readback_" + str(n), "PASS: owned dialog, live rooted/SDK scopes, unavailable fields and protected tab; closed to original document")
+            wait(lambda: app.text(100) == "Fixture selected", 8)
+            record("inspector_readback_" + str(n), "PASS: owned native panel, live rooted/SDK scopes, unavailable fields and protected tab; closed to original document")
     except Exception as e:
         # Never log potentially identifying paths, dialog content or clipboard values.
         # Win32 function identifiers are diagnostic metadata, not content.

@@ -1,4 +1,4 @@
-use browser_core::Session;
+use browser_core::{Session, TabDescriptor};
 use std::{fs, path::PathBuf};
 fn dir(suffix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -10,9 +10,14 @@ fn dir(suffix: &str) -> PathBuf {
 }
 fn sample() -> Session {
     Session {
-        version: 2,
+        version: 3,
         active: 1,
-        urls: vec![String::new(), "https://example.test/work?cap=x#note".into()],
+        tabs: vec![
+            TabDescriptor::Home,
+            TabDescriptor::Web {
+                url: "https://example.test/work?cap=x#note".into(),
+            },
+        ],
         pinned: vec![false, true],
         history: vec!["https://example.test/forget".into()],
         bookmarks: vec!["https://example.test/bmark".into()],
@@ -33,7 +38,12 @@ fn direct_clear_and_fallback_cannot_resurrect() {
     assert!(bak);
     assert!(a.history.is_empty());
     assert_eq!(a.pinned, vec![false, true]);
-    assert_eq!(a.urls[1], "https://example.test/work");
+    assert_eq!(
+        a.tabs[1],
+        TabDescriptor::Web {
+            url: "https://example.test/work".into()
+        }
+    );
     assert_eq!(a.bookmarks.len(), 1);
 }
 #[test]
@@ -61,11 +71,15 @@ fn maximum_crud_budget_and_lazy_fields() {
     let d = dir("max");
     let p = d.join("session.json");
     let mut s = sample();
-    s.urls = (0..100)
+    let urls: Vec<String> = (0..100)
         .map(|id| format!("https://example.test/{id}/{}", "x".repeat(8140)))
         .collect();
-    s.history = s.urls.clone();
-    s.bookmarks = s.urls.clone();
+    s.history = urls.clone();
+    s.bookmarks = urls.clone();
+    s.tabs = urls
+        .into_iter()
+        .map(|url| TabDescriptor::Web { url })
+        .collect();
     s.active = 99;
     s.pinned = (0..100).map(|i| i == 99).collect();
     s.save(&p).unwrap();

@@ -73,9 +73,10 @@ def run():
     def snapshot_matches(file, expected):
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
-            urls = data["urls"]
+            tabs = data["tabs"]
+            urls = [t.get("url", "") for t in tabs]
             active = data["active"]
-            return (data["version"] == 2 and urls[active] == expected
+            return (data["version"] == 3 and tabs[active] == {"kind": "web", "url": expected}
                     and len(data["pinned"]) == len(urls)
                     and all(not u or ("?" not in u and "#" not in u) for u in urls))
         except (FileNotFoundError, UnicodeError, KeyError, ValueError, IndexError, TypeError):

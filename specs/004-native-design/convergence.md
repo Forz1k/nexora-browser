@@ -1,0 +1,2 @@
+# Convergence
+Code and a green lint run alone do not accept this candidate. See the linked GitHub Actions for run-specific SHA, negative controls and measurement gates. Unverified or unsupported: real 4/8 GiB Windows client, physical HDD, mixed physical DPI, sustained daily-use responsiveness, unrestricted downloads, extension APIs and client printing. No public release. The private evidence package documents the exact artifacts and outstanding checks.

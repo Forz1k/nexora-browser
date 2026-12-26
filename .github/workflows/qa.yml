@@ -1,9 +1,9 @@
 name: Windows foundation
 on:
   push:
-    branches: [feature/v0.3-resource-engine]
+    branches: [feature/v0.4-native-design]
   pull_request:
-    branches: [feature/v0.2-secure-foundation]
+    branches: [feature/v0.3-resource-engine]
   workflow_dispatch:
 permissions:
   contents: read
@@ -64,6 +64,8 @@ jobs:
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
         name: Distinguish cold reader recreation from warm tab switches
         run: python tests/resource_reload_v03.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.deps.outcome == 'success' }}
+        run: python tests/watchdog_windows.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         name: Recheck MSVC GUI candidate identity
         shell: pwsh

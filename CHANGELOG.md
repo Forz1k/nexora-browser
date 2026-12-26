@@ -1,3 +1,6 @@
+# 0.4 · native design, unreleased
+Native horizontal/side/compact tab layouts, task pages, on-demand Resource Center, safe previews and appearance controls. Versioned safe tab descriptors, budget preferences, bounded recovery with same-controller readback. Protected documents, system title bar and default download denial retained. Hosted qualification and client qualification are separate.
+
 # 0.3 · private qualification
 Guarded automatic release of native-authored immutable tabs, explicit confirmed manual discard, real HRESULT-aware suspend/resume and privacy-safe transient links. Atomic clear outcomes, off-STA process snapshots and matched multi-tab lab. No client certification or general site savings claim.
 

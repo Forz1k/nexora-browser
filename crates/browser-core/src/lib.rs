@@ -1,7 +1,8 @@
 //! Platform-independent navigation, lifecycle and storage policy.
 pub mod resource;
 mod storage;
-pub use storage::{safe_entry, Session, WriteStatus, Writer};
+pub mod watchdog;
+pub use storage::{safe_entry, Appearance, GuideId, Session, TabDescriptor, WriteStatus, Writer};
 use url::Url;
 
 pub const MAX_TABS: usize = 100;

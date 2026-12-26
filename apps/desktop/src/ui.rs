@@ -7,57 +7,79 @@ thread_local! {static LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(fal
 pub fn set_light(v: bool) {
     LIGHT.set(v);
 }
-fn bg() -> u32 {
-    if LIGHT.get() {
-        0xfaf8f6
+thread_local! {static HIGH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};static ACC:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};static SYSTEM_LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub fn is_light() -> bool {
+    LIGHT.get()
+}
+pub unsafe fn platform_colors() {
+    use windows_sys::Win32::{
+        System::Registry::*,
+        UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+    };
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    HIGH.set(
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            (&mut hc as *mut HIGHCONTRASTW).cast(),
+            0,
+        ) != 0
+            && hc.dwFlags & HCF_HIGHCONTRASTON != 0,
+    );
+    let mut v = 1u32;
+    let mut len = 4;
+    let ok = RegGetValueW(
+        HKEY_CURRENT_USER,
+        wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+        wide("AppsUseLightTheme").as_ptr(),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut v as *mut u32).cast(),
+        &mut len,
+    ) == 0;
+    SYSTEM_LIGHT.set(if ok {
+        v != 0
     } else {
-        0x17100e
+        (GetSysColor(COLOR_WINDOW) & 255) > 128
+    });
+}
+fn pal(dark: u32, light: u32, system: i32) -> u32 {
+    if HIGH.get() {
+        unsafe { GetSysColor(system) }
+    } else if LIGHT.get() {
+        light
+    } else {
+        dark
     }
+}
+fn bg() -> u32 {
+    pal(0x17100e, 0xf9f6f5, COLOR_WINDOW)
 }
 fn surface() -> u32 {
-    if LIGHT.get() {
-        0xfffdfb
-    } else {
-        0x241a17
-    }
+    pal(0x241a17, 0xffffff, COLOR_BTNFACE)
 }
 fn panel() -> u32 {
-    if LIGHT.get() {
-        0xf1e8e4
-    } else {
-        0x322420
-    }
+    pal(0x322420, 0xf3edeb, COLOR_WINDOW)
 }
 fn ink_color() -> u32 {
-    if LIGHT.get() {
-        0x2d201e
-    } else {
-        0xebe7e5
-    }
+    pal(0xebe7e5, 0x241a17, COLOR_WINDOWTEXT)
 }
 fn dim() -> u32 {
-    if LIGHT.get() {
-        0x57443f
-    } else {
-        0xbeada7
-    }
+    pal(0xbeada7, 0x705d53, COLOR_WINDOWTEXT)
 }
 fn violet() -> u32 {
-    if LIGHT.get() {
-        0xa63d63
-    } else {
-        0xf88c81
-    }
+    const D: [u32; 6] = [0xf88c81, 0xaedc70, 0x98baff, 0xfbaabf, 0xe7d56a, 0xe7a6fa];
+    const L: [u32; 6] = [0xc9464f, 0x48620c, 0x16478f, 0x921b63, 0x725700, 0x852f80];
+    let i = ACC.get().min(5);
+    pal(D[i], L[i], COLOR_HOTLIGHT)
 }
 fn rule_color() -> u32 {
-    if LIGHT.get() {
-        0xc9bab4
-    } else {
-        0x453531
-    }
+    pal(0x4a3834, 0xd4cdc9, COLOR_WINDOWFRAME)
 }
-pub const TOP: i32 = 102;
-pub const TABS: usize = 6;
+pub const TABS: usize = design::ROWS;
 pub const TAB: usize = 100;
 pub const CLOSE: usize = 200;
 pub const ADD: usize = 1;
@@ -108,6 +130,14 @@ pub struct Paint {
     pub office: bool,
     pub loading: bool,
     pub editing: bool,
+    pub view: Page,
+    pub title: String,
+    pub desc: String,
+    pub sec: usize,
+    pub mode: u8,
+    pub width: u16,
+    pub density: u8,
+    pub empty_marks: bool,
 }
 thread_local! {static DISPLAY:RefCell<Paint>=RefCell::new(Paint::default());}
 pub fn wide(s: &str) -> Vec<u16> {
@@ -214,11 +244,13 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
     let x = r.right / 2;
     let y = r.bottom / 2;
     let (active, office, loading) = DISPLAY.with_borrow(|p| (p.active, p.office, p.loading));
-    let selected = id == TAB + active || id == CLOSE + active;
-    let c = if selected || id == START || d.itemState & ODS_SELECTED != 0 {
+    let selected = DISPLAY.with_borrow(|p| p.view == Page::Settings && id == SECTION + p.sec)
+        || id == TAB.saturating_add(active)
+        || id == CLOSE.saturating_add(active);
+    let c = if HIGH.get() {
+        surface()
+    } else if selected || id == START || d.itemState & ODS_SELECTED != 0 || id == MODE && office {
         panel()
-    } else if id == MODE && office {
-        0x543a32
     } else {
         surface()
     };
@@ -274,7 +306,7 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
             DeleteObject(pen);
             path(&[(7, -8), (7, -4), (3, -4)])
         }
-        CLOSE.. => {
+        n if (CLOSE..CLOSE + TABS).contains(&n) => {
             path(&[(-5, -5), (5, 5)]);
             path(&[(-5, 5), (5, -5)])
         }
@@ -296,10 +328,28 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
             r.left = s(56);
             r.right -= s(20);
             draw(h, dc, "Поиск или адрес сайта", r, 16, 400, dim(), DT_LEFT);
-            draw(h, dc, "Ctrl + L", r, 13, 600, violet(), DT_RIGHT);
+            if r.right - r.left > s(216) {
+                draw(h, dc, "Ctrl + L", r, 13, 600, violet(), DT_RIGHT);
+            }
         }
         _ => {
-            let tab = id >= TAB;
+            let tab = (TAB..TAB + TABS).contains(&id);
+            if tab && DISPLAY.with_borrow(|p| p.mode == 2) {
+                let name = text(d.hwndItem);
+                let num = DISPLAY.with_borrow(|p| if p.active == id - TAB { "●" } else { "○" });
+                draw(
+                    h,
+                    dc,
+                    num,
+                    r,
+                    20,
+                    600,
+                    if selected { violet() } else { dim() },
+                    DT_CENTER,
+                );
+                let _ = name;
+                return;
+            }
             if tab {
                 r.left += s(10);
                 r.right -= s(4)
@@ -329,31 +379,143 @@ unsafe fn paint(h: HWND) {
     let s = |n| scale(h, n);
     let w = r.right;
     let height = r.bottom;
-    let x = w / 2;
-    let y = (height + s(TOP)) / 2;
     DISPLAY.with_borrow(|p| {
- fill(dc,r,bg());fill(dc,area(0,0,w,s(88)),surface());
- fill(dc,area(0,s(87),w,s(1)),rule_color());
- mark(dc,s(23),s(22),s(8));
- let end=w-s(329);
- round(dc,area(s(119),s(47),end-s(119),s(35)),if p.editing{violet()}else{rule_color()},s(14));
- round(dc,area(s(120),s(48),end-s(121),s(33)),panel(),s(13));
- draw(h,dc,&p.info,area(s(14),s(87),w-s(28),s(15)),11,400,if p.error{0xa5adff}else{dim()},DT_LEFT);
- if p.start{
-  mark(dc,x,y-s(116),s(21));
-  draw(h,dc,"N E X O R A",area(0,y-s(81),w,s(58)),36,650,ink_color(),DT_CENTER);
-  draw(h,dc,"Новая вкладка    Ctrl + T           Закрыть    Ctrl + W           Переключить    Ctrl + Tab",area(0,y+s(81),w,s(32)),14,400,dim(),DT_CENTER);
-  draw(h,dc,if p.office{"OFFICE LITE     /     0.3  QA"}else{"BALANCED     /     0.3  QA"},area(0,height-s(53),w,s(26)),12,600,violet(),DT_CENTER)
- }
- });
+        let dpi = GetDpiForWindow(h).max(96) as i32;
+        let g = design::layout(w * 96 / dpi, height * 96 / dpi, p.mode, p.width, p.density);
+        let side = s(g.side);
+        let top = s(g.web.y);
+        let mid = side + (w - side) / 2;
+        fill(dc, r, bg());
+        fill(dc, area(0, 0, w, s(g.status)), surface());
+        if side > 0 {
+            fill(dc, area(0, 0, side, height), surface());
+            fill(dc, area(side - s(1), 0, s(1), height), rule_color());
+        }
+        mark(dc, s(23), s(22), s(8));
+        let right = w - s(if g.compact { 142 } else { 230 });
+        round(
+            dc,
+            area(
+                side + s(124),
+                s(g.toolbar),
+                (right - side - s(124)).max(0),
+                s(g.row),
+            ),
+            if p.editing { violet() } else { rule_color() },
+            s(12),
+        );
+        round(
+            dc,
+            area(
+                side + s(125),
+                s(g.toolbar + 1),
+                (right - side - s(126)).max(0),
+                s(g.row - 2),
+            ),
+            panel(),
+            s(11),
+        );
+        fill(dc, area(side, s(g.status), w - side, s(1)), rule_color());
+        draw(
+            h,
+            dc,
+            &p.info,
+            area(side + s(16), s(g.status + 1), w - side - s(28), s(16)),
+            11,
+            400,
+            if p.error { violet() } else { dim() },
+            DT_LEFT,
+        );
+        if p.view != Page::Document {
+            draw(
+                h,
+                dc,
+                &p.title,
+                area(side + s(24), top + s(8), w - side - s(125), s(36)),
+                24,
+                620,
+                ink_color(),
+                DT_LEFT,
+            );
+            draw(
+                h,
+                dc,
+                &p.desc,
+                area(side + s(24), top + s(45), w - side - s(48), s(22)),
+                13,
+                400,
+                dim(),
+                DT_LEFT,
+            );
+        } else if p.start {
+            let y = top + (height - top) / 2;
+            let row = area(side + s(14), y - s(123), w - side - s(28), s(25));
+            mark(dc, mid, y - s(149), s(14));
+            draw(
+                h,
+                dc,
+                "N E X O R A   /   B R O W S E R",
+                row,
+                12,
+                620,
+                violet(),
+                DT_CENTER,
+            );
+            draw(
+                h,
+                dc,
+                "Новая вкладка",
+                area(side + s(14), y - s(99), w - side - s(28), s(48)),
+                32,
+                620,
+                ink_color(),
+                DT_CENTER,
+            );
+            draw(
+                h,
+                dc,
+                if p.empty_marks {
+                    "Быстрые ссылки появятся здесь, когда вы добавите закладки."
+                } else {
+                    "БЫСТРЫЕ ССЫЛКИ"
+                },
+                area(side + s(8), y + s(37), w - side - s(16), s(22)),
+                13,
+                400,
+                dim(),
+                DT_CENTER,
+            );
+            if height - top > s(435) {
+                draw(
+                    h,
+                    dc,
+                    if p.office {
+                        "OFFICE LITE    /    ЛОКАЛЬНЫЙ СТАРТ"
+                    } else {
+                        "BALANCED    /    ЛОКАЛЬНЫЙ СТАРТ"
+                    },
+                    area(side, height - s(41), w - side, s(25)),
+                    11,
+                    600,
+                    violet(),
+                    DT_CENTER,
+                );
+            }
+        }
+    });
     EndPaint(h, &ps);
 }
 pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
-        n if n == WM_APP + 3 => emit(h, Event::InspectorReady),
+        n if n == WM_APP + 4 => emit(h, Event::ExportResult(w != 0)),
+        n if n == WM_APP + 3 => emit(h, Event::InspectorReady(w as u32)),
         n if n == WM_APP + 2 => emit(h, Event::SaveError),
         WM_CLOSE => emit(h, Event::Quit),
         WM_DESTROY => PostQuitMessage(0),
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
+            platform_colors();
+            emit(h, Event::Focus);
+        }
         WM_SIZE | WM_MOVE => emit(h, Event::Layout),
         WM_GETMINMAXINFO => {
             let a = &mut *(l as *mut MINMAXINFO);
@@ -379,6 +541,12 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                 if matches!(w >> 16, 0x100 | 0x200) {
                     emit(h, Event::Focus)
                 }
+            } else if id == SEARCH && w >> 16 == 0x300 {
+                emit(h, Event::Command(REFILTER));
+            } else if id == LIST {
+                if w >> 16 == LBN_DBLCLK as usize {
+                    emit(h, Event::Command(OPEN_ROW));
+                }
             } else if w >> 16 == 0 {
                 emit(h, Event::Command(id))
             }
@@ -386,7 +554,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
         WM_TIMER => emit(h, Event::Tick(w)),
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
             SetTextColor(dc, ink_color());
             SetBkColor(dc, panel());
@@ -402,6 +570,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
     0
 }
 pub unsafe fn init(h: HWND) {
+    platform_colors();
     for (id, name) in [
         (ADD, "Новая вкладка"),
         (MENU, "Меню"),
@@ -415,18 +584,43 @@ pub unsafe fn init(h: HWND) {
         (PIN, "Закрепить"),
         (START, "Поиск или адрес"),
         (ADDRESS, ""),
+        (SEARCH, ""),
+        (REPORT, ""),
+        (LIST, ""),
+        (EXIT_PAGE, "К странице"),
+        (STRIP_PREV, "‹"),
+        (STRIP_NEXT, "›"),
+        (TAB_SEARCH, "Вкладки"),
+        (SETTINGS, "Настройки"),
+        (BOOKMARKS, "Закладки"),
+        (QUICK1, "Закладка"),
+        (QUICK2, "Закладка"),
+        (QUICK3, "Закладка"),
     ]
     .into_iter()
+    .chain((0..ACTIONS).map(|i| (ACTION + i, "Действие")))
+    .chain((0..7).map(|i| (SECTION + i, section_name(i))))
     .chain((0..TABS).flat_map(|i| [(TAB + i, "Вкладка"), (CLOSE + i, "Закрыть")]))
     {
-        let edit = id == ADDRESS;
+        let edit = matches!(id, ADDRESS | SEARCH | REPORT);
         CreateWindowExW(
             0,
-            wide(if edit { "EDIT" } else { "BUTTON" }).as_ptr(),
+            wide(if edit {
+                "EDIT"
+            } else if id == LIST {
+                "LISTBOX"
+            } else {
+                "BUTTON"
+            })
+            .as_ptr(),
             wide(name).as_ptr(),
             WS_CHILD
                 | WS_TABSTOP
-                | if edit {
+                | if id == REPORT {
+                    WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32
+                } else if id == LIST {
+                    WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32
+                } else if edit {
                     ES_AUTOHSCROLL as u32
                 } else {
                     BS_OWNERDRAW as u32
@@ -442,14 +636,36 @@ pub unsafe fn init(h: HWND) {
         );
     }
     SendMessageW(GetDlgItem(h, ADDRESS as i32), 0x00c5, 4096, 0);
+    SendMessageW(GetDlgItem(h, SEARCH as i32), 0x00c5, 120, 0);
+    SendMessageW(
+        GetDlgItem(h, SEARCH as i32),
+        windows_sys::Win32::UI::Controls::EM_SETCUEBANNER,
+        1,
+        wide("Поиск по списку").as_ptr() as isize,
+    );
 }
 pub unsafe fn edit_font(h: HWND, old: HFONT) -> HFONT {
     let f = font(h, 16, 400);
-    SendMessageW(GetDlgItem(h, ADDRESS as i32), WM_SETFONT, f as usize, 1);
+    for id in [ADDRESS, SEARCH, LIST, REPORT] {
+        SendMessageW(GetDlgItem(h, id as i32), WM_SETFONT, f as usize, 1);
+    }
     if !old.is_null() {
         DeleteObject(old);
     }
     f
+}
+pub unsafe fn geometry(app: &App) -> design::Layout {
+    let mut r = RECT::default();
+    GetClientRect(app.h, &mut r);
+    let dpi = GetDpiForWindow(app.h).max(96) as i32;
+    let p = &app.prefs.appearance;
+    design::layout(
+        r.right * 96 / dpi,
+        r.bottom * 96 / dpi,
+        p.layout,
+        p.width,
+        p.density,
+    )
 }
 pub unsafe fn arrange(app: &App) {
     let h = app.h;
@@ -461,74 +677,313 @@ pub unsafe fn arrange(app: &App) {
     let dpi = GetDpiForWindow(h).max(96) as i32;
     let w = r.right * 96 / dpi;
     let height = r.bottom * 96 / dpi;
-    let put = |id: usize, x, y, width, height, visible| {
+    let g = geometry(app);
+    let page = app.native.page;
+    let offset = app.offset();
+    let put = |id: usize, x, y, width, height_dip, show: bool| {
         let a = GetDlgItem(h, id as i32);
-        if visible {
-            MoveWindow(
+        let b = design::Box2::new(x, y, width, height_dip).clipped(w, height);
+        let show = show && b.w > 0 && b.h > 0;
+        if show {
+            SetWindowPos(
                 a,
-                scale(h, x),
-                scale(h, y),
-                scale(h, width),
-                scale(h, height),
-                1,
+                null_mut(),
+                scale(h, b.x),
+                scale(h, b.y),
+                scale(h, b.x + b.w) - scale(h, b.x),
+                scale(h, b.y + b.h) - scale(h, b.y),
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        ShowWindow(a, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if (IsWindowVisible(a) != 0) != show {
+            ShowWindow(a, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
     };
-    let tabw = ((w - 132) / app.tabs.len().min(TABS) as i32).clamp(90, 202);
-    let mut x = 44;
+    let n = (app.tabs.len() - offset).min(g.count);
+    let v = g.side > 0;
+    let tight = app.prefs.appearance.layout == 2;
+    let scroll = app.tabs.len() > g.count;
+    let tw = ((w - if scroll { 236 } else { 174 }) / n.max(1) as i32).clamp(48, 198);
     for i in 0..TABS {
-        let visible = app.offset() + i < app.tabs.len();
-        put(TAB + i, x, 5, tabw - 29, 34, visible);
-        put(CLOSE + i, x + tabw - 29, 5, 26, 34, visible);
-        if visible {
-            x += tabw
-        }
-    }
-    put(ADD, x, 5, 36, 34, true);
-    put(MENU, w - 55, 5, 50, 34, true);
-    for (id, x, w) in [
-        (BACK, 8, 36),
-        (NEXT, 44, 36),
-        (RELOAD, 80, 36),
-        (ADDRESS, 131, w - 473),
-        (GO, w - 325, 36),
-        (PIN, w - 287, 83),
-        (SLEEP, w - 204, 46),
-        (MODE, w - 156, 83),
-        (STATS, w - 73, 70),
-    ] {
-        if id == ADDRESS {
-            put(id, x, 54, w, 23, true)
+        let visible = i < n;
+        let (x, y, width) = if v {
+            (6, 80 + i as i32 * (g.row + 4), g.side - 12)
         } else {
-            put(id, x, 47, w, 35, true)
-        }
+            (43 + i as i32 * tw, 4, tw)
+        };
+        let close = visible && !tight;
+        put(
+            TAB + i,
+            x,
+            y,
+            if tight { width } else { width - 28 },
+            g.row,
+            visible,
+        );
+        put(CLOSE + i, x + width - 28, y, 28, g.row, close);
+    }
+    if v {
+        put(ADD, 5, 43, if tight { 46 } else { g.side - 12 }, 32, true);
+        put(TAB_SEARCH, 45, 5, g.side - 52, 32, !tight);
+        put(
+            STRIP_PREV,
+            4,
+            height - 43,
+            if tight { 23 } else { 36 },
+            34,
+            scroll,
+        );
+        put(
+            STRIP_NEXT,
+            if tight { 28 } else { 42 },
+            height - 43,
+            if tight { 24 } else { 36 },
+            34,
+            scroll,
+        );
+    } else {
+        let x = 43 + n as i32 * tw;
+        put(ADD, x, 4, 34, g.row, true);
+        put(TAB_SEARCH, w - 94, 4, 86, g.row, true);
+        put(STRIP_PREV, x + 34, 4, 28, g.row, scroll);
+        put(STRIP_NEXT, x + 63, 4, 28, g.row, scroll);
+    }
+    let y = g.toolbar;
+    let base = g.side;
+    let end = w - if g.compact { 142 } else { 230 };
+    for (id, x, width) in [
+        (BACK, base + 8, 36),
+        (NEXT, base + 44, 36),
+        (RELOAD, base + 80, 36),
+        (GO, end + 3, 32),
+        (STATS, w - 105, 56),
+        (MENU, w - 47, 42),
+    ] {
+        put(id, x, y, width, g.row, true);
     }
     put(
-        START,
-        (w - 536) / 2,
-        (height + TOP) / 2 + 4,
-        536,
-        56,
-        app.current().url.is_empty() && !app.current().reader,
+        ADDRESS,
+        base + 133,
+        y + (g.row - 22) / 2,
+        end - base - 142,
+        22,
+        true,
     );
-    if let Some(v) = &app.current().view {
-        let _ = v.ctrl.SetBounds(windows::Win32::Foundation::RECT {
-            left: 0,
-            top: scale(h, TOP),
+    put(MODE, w - 192, y, 82, g.row, !g.compact);
+    put(PIN, 0, 0, 0, 0, false);
+    put(SLEEP, 0, 0, 0, 0, false);
+    let left = g.web.x;
+    let top = g.web.y;
+    let cw = g.web.w;
+    let ch = g.web.h;
+    let middle = top + ch / 2;
+    let home = page == Page::Document && app.current().url.is_empty() && !app.current().reader;
+    let boxw = (cw - 40).clamp(0, 544);
+    let home_x = left + (cw - boxw) / 2;
+    put(START, home_x, middle - 36, boxw, 50, home);
+    for (i, id) in [QUICK1, QUICK2, QUICK3].into_iter().enumerate() {
+        let width = boxw / 3;
+        let link = app.prefs.bookmarks.iter().rev().nth(i);
+        if let Some(link) = link {
+            label(GetDlgItem(h, id as i32), &design::chrome_label(link));
+        }
+        put(
+            id,
+            home_x + i as i32 * width,
+            middle + 65,
+            width - 4,
+            32,
+            home && link.is_some(),
+        );
+    }
+    put(SETTINGS, home_x, middle + 106, boxw / 2 - 3, 34, home);
+    put(
+        BOOKMARKS,
+        home_x + boxw / 2 + 3,
+        middle + 106,
+        boxw / 2 - 3,
+        34,
+        home,
+    );
+    put(
+        EXIT_PAGE,
+        left + cw - 110,
+        top + 12,
+        96,
+        34,
+        page != Page::Document,
+    );
+    let settings = page == Page::Settings;
+    let contained = page != Page::Document;
+    let navw = if cw > 720 { 184 } else { 140 };
+    let small = ch < 480;
+    let row_h = if small { 29 } else { 36 };
+    for i in 0..7 {
+        put(
+            SECTION + i,
+            left + 16,
+            top + 78 + i as i32 * (row_h + 2),
+            navw,
+            row_h,
+            settings,
+        );
+    }
+    let px = left + if settings { navw + 32 } else { 16 };
+    let pw = (left + cw - px - 16).max(0);
+    let acts = actions(app);
+    let cols = if pw >= 580 { 3 } else { 2 };
+    let actions_height = acts.len().div_ceil(cols) as i32 * (row_h + 5);
+    let controls_top = top + ch - actions_height - 12;
+    for i in 0..ACTIONS {
+        let col = i % cols;
+        let row = i / cols;
+        put(
+            ACTION + i,
+            px + col as i32 * (pw / cols as i32),
+            controls_top + row as i32 * (row_h + 5),
+            pw / cols as i32 - 5,
+            row_h,
+            contained && i < acts.len(),
+        );
+    }
+    let searchable = contained && !settings;
+    put(SEARCH, px, top + 76, pw, 30, searchable);
+    let report_height = if page == Page::Resources {
+        ((controls_top - top - 122) / 2).max(48)
+    } else if settings {
+        (controls_top - top - 90).max(0)
+    } else {
+        36
+    };
+    let ry = if settings { top + 80 } else { top + 112 };
+    put(REPORT, px, ry, pw, report_height, contained);
+    put(
+        LIST,
+        px,
+        ry + report_height + 6,
+        pw,
+        (controls_top - ry - report_height - 12).max(0),
+        searchable,
+    );
+    if let Some(view) = &app.current().view {
+        let _ = view.ctrl.SetBounds(windows::Win32::Foundation::RECT {
+            left: scale(h, g.web.x),
+            top: scale(h, g.web.y),
             right: r.right,
             bottom: r.bottom,
         });
-        let _ = v.ctrl.NotifyParentWindowPositionChanged();
+        let _ = view.ctrl.NotifyParentWindowPositionChanged();
     }
     InvalidateRect(h, null(), 0);
+}
+thread_local! {static DRAG:std::cell::Cell<Option<(u64,i32,i32)>>=const{std::cell::Cell::new(None)};}
+pub unsafe fn tab_input(app: &mut App, m: &MSG) -> bool {
+    if !matches!(
+        m.message,
+        WM_MOUSEWHEEL
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MBUTTONUP
+            | WM_RBUTTONUP
+            | WM_CANCELMODE
+            | WM_CAPTURECHANGED
+    ) {
+        return false;
+    }
+    if matches!(m.message, WM_CANCELMODE | WM_CAPTURECHANGED) {
+        DRAG.set(None);
+        return false;
+    }
+    let hit = WindowFromPoint(m.pt);
+    let raw = GetDlgCtrlID(hit);
+    let slot = if GetParent(hit) == app.h && raw >= TAB as i32 && raw < (TAB + TABS) as i32 {
+        Some(raw as usize - TAB)
+    } else {
+        None
+    };
+    let id = slot
+        .and_then(|s| app.tabs.get(app.offset() + s))
+        .map(|t| t.id);
+    if m.message == WM_LBUTTONUP {
+        if let Some((from, x, y)) = DRAG.take() {
+            ReleaseCapture();
+            if let Some(to) = id {
+                if (m.pt.x - x).abs() + (m.pt.y - y).abs() >= 5 && from != to {
+                    app.move_tab(from, to);
+                } else if to == from {
+                    if let Some(i) = app.locate(from) {
+                        app.select(i);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    let Some(id) = id else { return false };
+    match m.message {
+        WM_MOUSEWHEEL => {
+            app.command(if (m.wParam >> 16) as i16 > 0 {
+                STRIP_PREV
+            } else {
+                STRIP_NEXT
+            });
+        }
+        WM_LBUTTONDOWN => {
+            SetFocus(hit);
+            SetCapture(hit);
+            DRAG.set(Some((id, m.pt.x, m.pt.y)));
+        }
+        WM_MBUTTONUP => {
+            if let Some(i) = app.locate(id) {
+                app.close(i);
+            }
+        }
+        WM_RBUTTONUP => {
+            let opts = [
+                "Выбрать",
+                "Закрыть",
+                "Переместить раньше",
+                "Переместить позже",
+            ]
+            .map(String::from);
+            let choice = app.choose(&opts);
+            if let Some(i) = app.locate(id) {
+                match choice {
+                    Some(0) => app.select(i),
+                    Some(1) => app.close(i),
+                    Some(2) => app.move_tab(id, app.tabs[i.saturating_sub(1)].id),
+                    Some(3) => app.move_tab(id, app.tabs[(i + 1).min(app.tabs.len() - 1)].id),
+                    _ => (),
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 pub unsafe fn render(app: &App) {
     let h = app.h;
     let t = app.current();
     let editing = GetFocus() == app.edit;
+    let ap = &app.prefs.appearance;
+    let light = if ap.theme == 2 {
+        SYSTEM_LIGHT.get()
+    } else {
+        ap.theme == 1
+    };
+    set_light(light);
+    ACC.set(ap.accent as usize);
+    let (heading, subtitle) = title(app);
     DISPLAY.replace(Paint {
-        active: app.index - app.offset(),
+        view: app.native.page,
+        title: heading.into(),
+        desc: subtitle.into(),
+        sec: app.native.section,
+        mode: ap.layout,
+        width: ap.width,
+        density: ap.density,
+        empty_marks: app.prefs.bookmarks.is_empty(),
+        active: app.index.checked_sub(app.offset()).unwrap_or(usize::MAX),
         office: app.office,
         info: format!(
             "{} / {}     {}",
@@ -589,7 +1044,7 @@ pub unsafe fn render(app: &App) {
                     _ if t.life.protection.pinned => "• ",
                     _ => "",
                 },
-                title
+                design::chrome_label(title)
             ),
         );
         InvalidateRect(a, null(), 0);
@@ -624,5 +1079,6 @@ pub unsafe fn render(app: &App) {
     if !editing && GetFocus() != GetDlgItem(h, GO as i32) {
         label(app.edit, &t.url)
     }
+    panels::refresh(app);
     arrange(app)
 }

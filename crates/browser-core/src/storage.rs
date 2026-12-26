@@ -15,12 +15,83 @@ use std::{
 // Three lists of <=100 canonical URLs, each <=8192 bytes, plus JSON.
 const LIMIT: usize = 3 * 1024 * 1024;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+/// No URL or user-controlled payload exists in the internal guide variant.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TabDescriptor {
+    Home,
+    Guide { id: GuideId },
+    Web { url: String },
+}
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideId {
+    GettingStarted,
+}
+impl TabDescriptor {
+    pub fn from_live(guide: bool, url: &str) -> Self {
+        if guide {
+            Self::Guide {
+                id: GuideId::GettingStarted,
+            }
+        } else {
+            location(url).map_or(Self::Home, |url| Self::Web { url })
+        }
+    }
+    fn sanitized(&self) -> Option<Self> {
+        match self {
+            Self::Web { url } => location(url).map(|url| Self::Web { url }),
+            _ => Some(self.clone()),
+        }
+    }
+}
+/// Numeric UI selectors are validated at the persistence boundary, not used as array indices.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    pub layout: u8,
+    pub width: u16,
+    pub density: u8,
+    pub accent: u8,
+    pub reduced_motion: bool,
+    pub theme: u8,
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            layout: 0,
+            width: 224,
+            density: 0,
+            accent: 0,
+            reduced_motion: false,
+            theme: 0,
+        }
+    }
+}
+impl Appearance {
+    pub fn validated(self) -> Self {
+        Self {
+            layout: if self.layout <= 2 { self.layout } else { 0 },
+            width: if (160..=360).contains(&self.width) {
+                self.width
+            } else {
+                224
+            },
+            density: if self.density <= 2 { self.density } else { 0 },
+            accent: if self.accent <= 5 { self.accent } else { 0 },
+            reduced_motion: self.reduced_motion,
+            theme: if self.theme <= 2 { self.theme } else { 0 },
+        }
+    }
+}
+fn one() -> u8 {
+    1
+}
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Session {
-    #[serde(default)]
     pub version: u8,
-    pub urls: Vec<String>,
+    pub tabs: Vec<TabDescriptor>,
     pub office: bool,
     #[serde(default)]
     pub active: usize,
@@ -34,6 +105,33 @@ pub struct Session {
     pub search: u8,
     #[serde(default)]
     pub light: bool,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default = "one")]
+    pub warm: u8,
+    #[serde(default)]
+    pub appearance: Appearance,
+}
+/// Accepted historical wire formats only; no string (including a data URI) infers a guide.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Legacy {
+    #[serde(default, rename = "version")]
+    _version: u8,
+    urls: Vec<String>,
+    office: bool,
+    #[serde(default)]
+    active: usize,
+    #[serde(default)]
+    pinned: Vec<bool>,
+    #[serde(default)]
+    history: Vec<String>,
+    #[serde(default)]
+    bookmarks: Vec<String>,
+    #[serde(default)]
+    search: u8,
+    #[serde(default)]
+    light: bool,
 }
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot")
@@ -43,56 +141,103 @@ fn clean_list(v: &[String], limit: usize) -> Vec<String> {
 }
 impl Session {
     pub fn clean(&self) -> Self {
-        let mut urls = Vec::new();
+        let mut tabs = Vec::new();
         let mut pins = Vec::new();
         let mut active = 0;
-        for (i, u) in self.urls.iter().take(MAX_TABS).enumerate() {
-            if let Some(clean) = if u.is_empty() {
-                Some(String::new())
-            } else {
-                location(u)
-            } {
+        for (i, t) in self.tabs.iter().take(MAX_TABS).enumerate() {
+            if let Some(clean) = t.sanitized() {
                 if i <= self.active {
-                    active = urls.len();
+                    active = tabs.len();
                 }
-                urls.push(clean);
+                tabs.push(clean);
                 pins.push(self.pinned.get(i).copied().unwrap_or(false));
             }
         }
         Self {
-            version: 2,
-            urls,
-            office: self.office,
+            version: 3,
+            tabs,
             active,
+            office: self.office,
             pinned: pins,
             history: clean_list(&self.history, 100),
             bookmarks: clean_list(&self.bookmarks, 100),
             search: self.search.min(2),
             light: self.light,
+            custom: self.office && self.custom,
+            warm: if (1..=3).contains(&self.warm) {
+                self.warm
+            } else {
+                1
+            },
+            appearance: self.appearance.validated(),
         }
+    }
+    /// Export contains configuration only: no URL, history, bookmark, tab, profile path, or title.
+    pub fn export_settings(&self) -> io::Result<Vec<u8>> {
+        let s = self.clean();
+        Ok(serde_json::to_vec_pretty(&serde_json::json!({
+            "version":1,"appearance":s.appearance,"office":s.office,"custom":s.custom,"warm":s.warm,"search":s.search
+        }))?)
     }
     fn parse(bytes: &[u8]) -> io::Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(bytes)?;
-        let version = v.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-        if version > 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "newer session version",
-            ));
-        }
-        let mut s: Self = serde_json::from_value(v)?;
-        if s.urls.len() > MAX_TABS
+        let version = match v.get("version") {
+            Some(val) => val.as_u64().ok_or_else(bad)?,
+            None => 1,
+        };
+        let s: Self = match version {
+            1 | 2 => {
+                let mut old: Legacy = serde_json::from_value(v)?;
+                if old.urls.len() > MAX_TABS || old.pinned.len() > MAX_TABS {
+                    return Err(bad());
+                }
+                if version == 1 {
+                    old.urls.truncate(MAX_TABS - 1);
+                    old.urls.insert(0, String::new());
+                    old.active = 0;
+                    old.pinned.clear();
+                }
+                Self {
+                    tabs: old
+                        .urls
+                        .into_iter()
+                        .map(|url| {
+                            if url.is_empty() {
+                                TabDescriptor::Home
+                            } else {
+                                TabDescriptor::Web { url }
+                            }
+                        })
+                        .collect(),
+                    active: old.active,
+                    pinned: old.pinned,
+                    history: old.history,
+                    bookmarks: old.bookmarks,
+                    office: old.office,
+                    search: old.search,
+                    light: old.light,
+                    appearance: Appearance {
+                        theme: u8::from(old.light),
+                        ..Appearance::default()
+                    },
+                    ..Self::default()
+                }
+            }
+            3 => serde_json::from_value(v)?,
+            0 => return Err(bad()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "newer session version",
+                ))
+            }
+        };
+        if s.tabs.len() > MAX_TABS
             || s.history.len() > 100
             || s.bookmarks.len() > 100
             || s.pinned.len() > MAX_TABS
         {
             return Err(bad());
-        }
-        if version == 1 {
-            s.urls.truncate(MAX_TABS - 1);
-            s.urls.insert(0, String::new());
-            s.active = 0;
-            s.pinned.clear()
         }
         Ok(s.clean())
     }
@@ -381,7 +526,7 @@ mod tests {
     }
     fn sess(u: &str) -> Session {
         Session {
-            urls: vec!["".into(), u.into()],
+            tabs: vec![TabDescriptor::Home, TabDescriptor::Web { url: u.into() }],
             active: 1,
             pinned: vec![false, true],
             ..Default::default()
@@ -522,7 +667,7 @@ mod tests {
         let restored = Session::load(&f).unwrap().0;
         assert!(restored.history.is_empty());
         assert_eq!(restored.bookmarks, s.bookmarks);
-        assert_eq!(restored.urls, s.urls);
+        assert_eq!(restored.tabs, s.tabs);
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
@@ -547,10 +692,101 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
+    fn v2_to_v3_guide_must_be_native_issued() {
+        let old=br#"{"version":2,"urls":["","data:text/html,lookalike","https://example.test/p?secret=test#top"],"pinned":[false,false,true],"active":2,"light":true,"office":true}"#;
+        let mut s = Session::parse(old).unwrap();
+        assert_eq!(s.version, 3);
+        assert_eq!(s.active, 1);
+        assert_eq!(s.appearance.theme, 1);
+        assert!(s.office);
+        assert!(!s.custom);
+        assert_eq!(s.warm, 1);
+        assert_eq!(
+            s.tabs,
+            [
+                TabDescriptor::Home,
+                TabDescriptor::from_live(false, "https://example.test/p")
+            ]
+        );
+        s.tabs
+            .push(TabDescriptor::from_live(true, "data:synthetic"));
+        s.custom = true;
+        s.warm = 3;
+        s.appearance.layout = 1;
+        s.appearance.width = 250;
+        let path = dir();
+        let f = path.join("s.json");
+        s.save(&f).unwrap();
+        let data = fs::read_to_string(&f).unwrap();
+        for forbidden in ["data:", "secret", "top", "urls"] {
+            assert!(!data.contains(forbidden));
+        }
+        let (r, _) = Session::load(&f).unwrap();
+        assert_eq!(r, s.clean());
+        let export = String::from_utf8(r.export_settings().unwrap()).unwrap();
+        for forbidden in [
+            "example",
+            "history",
+            "bookmarks",
+            "tabs",
+            "pinned",
+            "getting_started",
+        ] {
+            assert!(!export.contains(forbidden));
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn descriptor_confusion_and_unknown_formats_fail_closed() {
+        for tab in [
+            r#"{"kind":"guide","id":"https://example.test/"}"#,
+            r#"{"kind":"guide","id":"getting_started","url":"data:x"}"#,
+            r#"{"kind":"raw","url":"file:///x"}"#,
+        ] {
+            let s = format!(r#"{{"version":3,"tabs":[{tab}],"office":false}}"#);
+            assert!(Session::parse(s.as_bytes()).is_err());
+        }
+        let s=Session::parse(br#"{"version":3,"tabs":[],"office":false,"warm":244,"custom":true,"appearance":{"width":65000,"layout":87,"density":99,"theme":255,"accent":47}}"#).unwrap();
+        assert!(!s.custom);
+        assert_eq!(s.warm, 1);
+        assert_eq!(s.appearance, Appearance::default());
+    }
+    #[test]
+    fn isolated_capacity_exhaustion_preserves_committed_snapshot() {
+        let path = dir();
+        let f = path.join("s.json");
+        let s = sess("https://old.invalid/");
+        s.save(&f).unwrap();
+        let mut too_big = s.clone();
+        too_big.history = vec!["https://example.test/".to_owned() + &"x".repeat(1200)];
+        let before = fs::read(&f).unwrap();
+        let mut remaining = before.len() + 16;
+        let result = too_big.save_with(&f, |p, b| {
+            remaining = remaining
+                .checked_sub(b.len())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::StorageFull))?;
+            replace_blob(p, b)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&f).unwrap(), before);
+        assert_eq!(Session::load(&f).unwrap(), (s.clean(), false));
+        assert_eq!(
+            Session::parse(&fs::read(f.with_extension("bak")).unwrap()).unwrap(),
+            s.clean()
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn migration() {
         let s =
             Session::parse(br#"{"urls":["https://a.org/p?q=1","data:x"],"office":true}"#).unwrap();
-        assert_eq!(s.urls, ["", "https://a.org/p"]);
+        assert_eq!(
+            s.tabs,
+            [
+                TabDescriptor::Home,
+                TabDescriptor::from_live(false, "https://a.org/p")
+            ]
+        );
         assert_eq!(s.active, 0);
         assert!(s.office);
     }
@@ -566,7 +802,11 @@ mod tests {
                 a.send(()).unwrap();
                 d.recv().unwrap();
             }
-            o.push(s.urls[1].clone());
+            if let TabDescriptor::Web { url } = &s.tabs[1] {
+                o.push(url.clone())
+            } else {
+                panic!("missing synthetic index")
+            };
             Ok(())
         })
         .unwrap();

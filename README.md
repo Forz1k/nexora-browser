@@ -1,3 +1,5 @@
+> **0.4 native design · private qualification candidate.** Source branch only, not a public release. See [native design scope and evidence](specs/004-native-design/spec.md).
+
 # NEXORA Browser 0.3
 
 V0.3: [Resource Engine](specs/003-resource-engine/ADR-001.md) · [Qualification](benchmarks/RESOURCE_LAB.md). Private QA, not release-approved.

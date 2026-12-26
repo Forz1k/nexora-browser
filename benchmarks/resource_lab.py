@@ -70,6 +70,12 @@ def counter(app,old):
     # Use the same control and WM_CLOSE sequence as the known V0.2 recovery check.
     # A Win32 MessageBox HWND can exist before its static children are populated.
     g.PostMessage(app.control(7),c.BM_CLICK,0,0)
+    # New native surface and historic MessageBox are different UI implementations.
+    # Never confuse the baseline modal with a candidate inline inspector.
+    from inspector_v04 import inline, inspector
+    if not old and inline(app):
+        with inspector(app, opened=True) as body:
+            return compact_counts(body, False)
     def owned():
         # A visible dialog alone isn't enough: use PID + class + exact caption + owner.
         for h in visible(app.p.pid,'#32770'):
