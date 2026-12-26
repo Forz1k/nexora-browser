@@ -1,0 +1,19 @@
+name: Isolated synthetic Windows attachment policy probe
+on:
+  push:
+    branches: [experiment/safe-download-lab]
+    paths: ['experiments/attachment_probe/**', '.github/workflows/windows-attachment-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  attachment-policy:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release --manifest-path experiments/attachment_probe/Cargo.toml
+      - name: Synthetic nonexecuted file, exact policy and metadata evidence
+        run: cargo run --locked --release --manifest-path experiments/attachment_probe/Cargo.toml -- --hosted-lab
