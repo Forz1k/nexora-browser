@@ -22,6 +22,17 @@ impl Drop for View {
     }
 }
 pub unsafe fn start(hwnd: HWND, path: &str, epoch: u64) -> Result<()> {
+    // The Windows shell presents Evergreen only. Do not inherit caller-provided
+    // loader paths, remote debugging pipes, runtime choices or extra switches.
+    // Enterprise machine policy is a separately trusted boundary; do not bypass it.
+    if std::env::vars_os().any(|(key, value)| {
+        key.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("WEBVIEW2_")
+            && !value.is_empty()
+    }) {
+        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+    }
     let expected = std::path::PathBuf::from(path);
     for p in expected.ancestors() {
         match browser_core::safe_entry(p) {
@@ -31,6 +42,12 @@ pub unsafe fn start(hwnd: HWND, path: &str, epoch: u64) -> Result<()> {
         }
     }
     std::fs::create_dir_all(&expected).map_err(|_| windows::Win32::Foundation::E_ACCESSDENIED)?;
+    if expected
+        .ancestors()
+        .any(|entry| browser_core::safe_entry(entry).is_err())
+    {
+        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+    }
     CreateCoreWebView2EnvironmentWithOptions(
         PCWSTR::null(),
         &HSTRING::from(path),
@@ -157,8 +174,7 @@ pub unsafe fn attach(hwnd: HWND, id: Key, ctrl: Controller) -> Result<View> {
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
                 let mut p = PWSTR::null();
-                a.Uri(&mut p)?;
-                if !browser_core::frame_allowed(&take_pwstr(p)) {
+                if a.Uri(&mut p).is_err() || !browser_core::frame_allowed(&take_pwstr(p)) {
                     a.SetCancel(true)?;
                     emit(
                         hwnd.0,
