@@ -177,11 +177,40 @@ def record(file, row):
         f.write(json.dumps(row) + "\n")
 
 
+def remove_owned_fixture(path, token, identity):
+    # The named numeric QA profile persists by design. Only the harness that
+    # exclusively created this exact directory may try to remove it. Python's
+    # Windows rmtree does not follow directory junction targets (3.8+).
+    import shutil
+    import stat
+    parent = pathlib.Path(tempfile.gettempdir())
+    if not token.isascii() or not token.isdigit() or path.parent != parent or path.name != "NexoraQA-"+token:
+        return False
+    for _ in range(12):
+        try:
+            current=path.lstat()
+            if stat.S_ISLNK(current.st_mode) or getattr(current,"st_file_attributes",0)&0x400 or (current.st_dev,current.st_ino)!=identity:
+                return False
+            for root, dirs, files in os.walk(path,followlinks=False):
+                for name in dirs+files:
+                    meta=(pathlib.Path(root)/name).lstat()
+                    if stat.S_ISLNK(meta.st_mode) or getattr(meta,"st_file_attributes",0)&0x400:
+                        return False
+            shutil.rmtree(path)
+            return True
+        except OSError:
+            time.sleep(.25)
+    return False
+
+
 def native_trials(mode, n, r):
     s, url = fixture.start()
     base = baseline()
     token = str(secrets.randbits(96))
     path = pathlib.Path(tempfile.gettempdir()) / ("NexoraQA-" + token)
+    path.mkdir(exist_ok=False)
+    original=path.lstat()
+    identity=(original.st_dev,original.st_ino)
     a = None
     row = {"app": mode, "tabs": n, "run": r, "before": base,
            "scenario": "native_start" if n == 0 else "sequential_open", "profile": "fresh"}
@@ -222,7 +251,12 @@ def native_trials(mode, n, r):
         raise
     finally:
         try:
-            if a: a.close()
+            if a:
+                a.close()
+                if a.p.returncode != 0 or not remove_owned_fixture(path, token, identity):
+                    raise RuntimeError("QA fixture cleanup not verified; retained owned test remnants")
+            elif any(path.iterdir()) or not remove_owned_fixture(path, token, identity):
+                raise RuntimeError("Test launch unverified; QA fixture retained")
         finally:
             s.shutdown()
             s.server_close()
