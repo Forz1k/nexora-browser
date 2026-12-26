@@ -23,7 +23,7 @@ jobs:
       - id: visual
         run: python tests/design_v04.py
       - name: Only authorized synthetic PNGs and their safe manifest; no binary, profile or desktop
-        if: steps.visual.outcome == 'success'
+        if: ${{ !cancelled() && hashFiles('qa/design-synthetic/manifest.json') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: nexora-v04-synthetic-window

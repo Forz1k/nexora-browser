@@ -20,7 +20,8 @@ from native import Browser, c, g, send_bounded, wait
 from inspector_v04 import inspector
 
 NAMES=('home-horizontal','home-vertical','home-collapsed','theme','settings','resource','history','bookmarks','home-light','web','small-guide')
-DEST=Path('qa/design-synthetic')
+DEST=Path('qa/design-renders-private')
+PUBLIC=Path('qa/design-synthetic')
 def emit(obj):print('DESIGN_UI '+json.dumps(obj,ensure_ascii=True,allow_nan=False),flush=True)
 
 def mandatory_env():
@@ -75,6 +76,21 @@ def main():
     source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
     tree=subprocess.check_output(['git','rev-parse','HEAD^{tree}'],text=True).strip()
     captures=[]; passed=[]; stage='launch'; app=None;s=None
+    def package(status):
+        # Only previously validated files enter the export directory. An incomplete/failed
+        # capture can exist in DEST and will never get uploaded. A signed-in desktop is not read.
+        import shutil
+        if not captures or r.fingerprints(r.native.exe)!=ident:return
+        PUBLIC.mkdir(parents=True,exist_ok=False)
+        for rec in captures:
+            name=rec['name']; src=DEST/name
+            if (name not in {n+'.png' for n in NAMES} or src.is_symlink() or
+                hashlib.sha256(src.read_bytes()).hexdigest()!=rec['sha256']):
+                raise ValueError('capture changed before export')
+            shutil.copyfile(src,PUBLIC/name)
+        summary={'source':source,'tree':tree,**ident,'kind':'GITHUB_HOSTED_WINDOWS_OWN_HWND_SYNTHETIC_ONLY',
+                 'status':status,'verified_screens':len(captures),'captures':captures,'checks':passed}
+        (PUBLIC/'manifest.json').write_text(json.dumps(summary,ensure_ascii=True,indent=2),encoding='utf-8')
     def mark(k):passed.append(k);emit({'verified':k})
     guard=psutil.virtual_memory();r.lab.reserve=reserve_bytes(guard.total,guard.available,True)
     r.lab.guard()
@@ -110,10 +126,24 @@ def main():
         command(app,28);mark('six-native-screens-and-theme')
         stage='size'; sizes=[]
         for w,h in ((1024,600),(1280,720),(1366,768),(1920,1080),(2560,1440),(3840,2160),(800,500)):
-            g.MoveWindow(app.h,0,0,w,h,True);wait(lambda:vis(14))
-            l,t,rr,bb=rect(14);client=g.GetClientRect(app.h);al,at=g.ScreenToClient(app.h,(l,t));br,bb=g.ScreenToClient(app.h,(rr,bb))
-            if not (0<=al<br<=client[2]+2 and 0<=at<bb<=client[3]+2):raise ValueError('address out of viewport')
-            sizes.append({'requested_outer':[w,h],'actual_client':list(client)[2:],'actual_dpi':ctypes.windll.user32.GetDpiForWindow(app.h)})
+            g.MoveWindow(app.h,0,0,w,h,True)
+            def observed_bounds():
+                client=g.GetClientRect(app.h)
+                l,t,rr,bb=rect(14)
+                al,at=g.ScreenToClient(app.h,(l,t));br,bottom=g.ScreenToClient(app.h,(rr,bb))
+                return (client[2],client[3],al,at,br,bottom)
+            def inside():
+                cw,ch,al,at,br,bb=observed_bounds()
+                return vis(14) and 0<=al<br<=cw+2 and 0<=at<bb<=ch+2
+            # WM_SIZE posts layout; a visible edit can briefly retain the previous client geometry.
+            try:wait(inside,5)
+            except TimeoutError:
+                emit({'geometry_failure':{'requested_outer':[w,h],'client_and_address':list(observed_bounds())}})
+                raise
+            obs=observed_bounds();row={'requested_outer':[w,h],'actual_client':list(obs[:2]),
+                'actual_outer':list(g.GetWindowRect(app.h))[2:],'address_client':list(obs[2:]),
+                'actual_dpi':ctypes.windll.user32.GetDpiForWindow(app.h)}
+            sizes.append(row);emit({'verified_bounds':row})
         emit({'sizes':sizes,'other_dpi_and_mixed':'NOT_RUN: physical DPI not faked by sending WM_DPICHANGED'})
         g.MoveWindow(app.h,0,0,1366,768,True)
         g.ShowWindow(app.h,c.SW_MINIMIZE);wait(lambda:g.IsIconic(app.h))
@@ -167,11 +197,12 @@ def main():
         if len({v['sha256'] for v in captures})!=len(NAMES):raise ValueError('duplicate screen capture')
         app.close();assert app.p.returncode==0;app=None
         if r.fingerprints(r.native.exe)!=ident:raise ValueError('binary changed')
-        manifest={'source':source,'tree':tree,**ident,'kind':'GITHUB_HOSTED_WINDOWS_OWN_HWND_SYNTHETIC_ONLY','captures':captures,'checks':passed}
-        (DEST/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=True,indent=2),encoding='utf-8')
+        package('COMPLETE')
         emit({'status':'COMPLETE','captures':len(captures),'source':source,'tree':tree,**ident})
     except Exception as e:
-        emit({'status':'FAIL','stage':stage,'error':type(e).__name__});raise SystemExit(2)
+        emit({'status':'FAIL','stage':stage,'error':type(e).__name__})
+        if not PUBLIC.exists():package('PARTIAL')
+        raise SystemExit(2)
     finally:
         if app:app.close()
         if s:s.shutdown();s.server_close()
