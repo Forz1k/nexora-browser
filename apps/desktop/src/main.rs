@@ -1662,11 +1662,15 @@ unsafe fn run(args: Vec<String>) {
         label(app.edit, &app.current().url);
     }
 
-    if app.current().reader {
+    if !session.appearance.startup_list && app.current().reader {
         app.select(app.index);
     }
     ShowWindow(h, SW_SHOW);
-    SetFocus(app.edit);
+    if session.appearance.startup_list {
+        app.command(TAB_SEARCH);
+    } else {
+        SetFocus(app.edit);
+    }
     render(&app);
     SetTimer(h, 2, 2000, None);
     let mut cleanup_permitted = false;

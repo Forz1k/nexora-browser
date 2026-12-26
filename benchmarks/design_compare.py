@@ -46,16 +46,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:pass
 
 def painted(im,idx):
-    # Win32 frame capture, not an HTTP/DOM activity claim. Tiny accidental palette matches cannot pass.
-    boxes=[]
+    # Check two sizeable contiguous horizontal runs on the same scanline interval
+    # rather than all pixels of either color. One unrelated antialiased caption
+    # pixel cannot inflate a global bounding box. Anchor positions are layout-independent.
+    masks=[]
     for color in (tint(idx),(254,161,29)):
-        masks=ImageChops.difference(im,Image.new('RGB',im.size,color)).split()
-        mask=ImageChops.lighter(ImageChops.lighter(masks[0],masks[1]),masks[2]).point(lambda x:255 if x<4 else 0)
-        box=mask.getbbox()
-        if not box or mask.histogram()[255]<1000:return False
-        boxes.append(box)
-    a,b=boxes
-    return abs(a[0]-b[0])<4 and a[2]-a[0]>=100 and abs(a[2]-b[2])<4 and abs(a[3]-b[1])<=3
+        channels=ImageChops.difference(im,Image.new('RGB',im.size,color)).split()
+        mask=ImageChops.lighter(ImageChops.lighter(channels[0],channels[1]),channels[2]).point(lambda x:255 if x<4 else 0)
+        masks.append(mask.tobytes())
+    w,h=im.size
+    run=re.compile(b'\xff{96,}')
+    def spans(mask,y):
+        return [(m.start(),m.end()) for m in run.finditer(mask[y*w:(y+1)*w])]
+    # The physical 144x20 CSS swatches scale with DPI. Require a solid two-color
+    # *region* (three neighboring sampled lines of each color), in the expected order.
+    def overlap(a,b):return min(a[1],b[1])-max(a[0],b[0])
+    for y in range(0,h-10,3):
+        for a in spans(masks[0],y):
+            if not all(any(overlap(a,v)>=96 for v in spans(masks[0],z)) for z in (y+3,y+6)):continue
+            for z in range(y+8,min(h-6,y+65),3):
+                for b in spans(masks[1],z):
+                    if (abs(a[0]-b[0])<=4 and abs(a[1]-b[1])<=5 and
+                        all(any(overlap(b,v)>=96 for v in spans(masks[1],t)) for t in (z+3,z+6))):return True
+    return False
 
 def frame(app,path):
     app.shot(path)
@@ -138,21 +151,24 @@ def trial(args,arm,index,server,tmp):
                 stage='warm-switch';p=url+f'{i:02}'
                 if painted(frame(app,shot),i):raise ValueError('same paint before click')
                 label='Design sample '+f'{i:02}'
-                # Find the named public tab in the *currently visible* strip.
-                slots=[]
-                for slot in range(18):
-                    try:
-                        h=app.control(100+slot)
-                        if r.g.IsWindowVisible(h) and app.text(100+slot)==label:slots.append(h)
-                    except OSError:pass
-                if len(slots)!=1:raise ValueError('ambiguous tab target')
-                t=time.monotonic();r.send_bounded(slots[0],r.c.BM_CLICK)
+                # Include any necessary strip-scroll in the total operation and record
+                # click-to-painted separately (predeclared warm gate = actual click-to-paint).
+                before=time.monotonic();ctrl=r.seek_row(app,i)
+                if app.text(ctrl)!=label:raise ValueError('wrong logical tab')
+                t=time.monotonic();r.send_bounded(app.control(ctrl),r.c.BM_CLICK)
                 r.lab.checked_wait(lambda:action_ready(app,i,n,p,shot),25)
-                rec['switch_ms'].append(round(1000*(time.monotonic()-t),2))
+                done=time.monotonic()
+                rec['switch_ms'].append(round(1000*(done-t),2))
+                rec.setdefault('scroll_plus_switch_ms',[]).append(round(1000*(done-before),2))
         if rec['state']!=r.counter(app,False): raise ValueError('controller state changed')
         rec['status']='OK'
     except Exception as e:
         rec.update(status='BLOCKED_OR_FAIL',stage=stage,error=type(e).__name__)
+        if stage in ('open-and-paint','warm-switch') and app:
+            try:rec['last_probe']=dict(idx=i,caption=r.caption(app,i,i if stage=='open-and-paint' else n),
+                exact_url=app.text(14)==p,reload=app.text(4)=='Обновить',expected_paint=painted(frame(app,shot),i),
+                server_hit=i in server.hits,sample_title=any(app.text(slot)==f'Design sample {i:02}' for slot in r.visible_rows(app).values()))
+            except Exception:pass
     finally:
         try:
             if app:app.close()

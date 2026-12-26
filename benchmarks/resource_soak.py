@@ -58,13 +58,13 @@ def main():
         r.native.exe=exe;app=r.Browser('--qa='+token)
         app.click(6);assert app.text(6)=='Office Lite'
         app.click(1);app.go(f'http://127.0.0.1:{server.server_port}/scratch')
-        r.lab.checked_wait(lambda:app.text(101)=='SYNTH EMPTY',20)
+        r.lab.checked_wait(lambda:r.row_text(app,1)=='SYNTH EMPTY',20)
         invoke(app.h,'Create synthetic draft')
-        r.lab.checked_wait(lambda:app.text(101)=='SYNTH STARTED',10)
+        r.lab.checked_wait(lambda:r.row_text(app,1)=='SYNTH STARTED',10)
         with tempfile.TemporaryDirectory(prefix='nxb-soak-frame-') as tmp:
             picture=pathlib.Path(tmp)/'owned.png'
             stage='open_readers'
-            # Native Home + draft + four known-safe reader cards: all six visible strip slots.
+            # Native Home + draft + four known-safe reader cards: adaptive slot binding is checked before each click.
             for idx in range(2,6):
                 r.send_bounded(app.h,r.c.WM_COMMAND,32)
                 r.lab.checked_wait(lambda:r.nav_ready(app,idx,idx,picture),25)
@@ -75,14 +75,14 @@ def main():
                 # Revisit the synthetic draft and confirm volatile state through the *button*;
                 # no form value, location or process identifier leaves this fixture.
                 stage='draft'
-                app.click(101)
+                r.click_row(app,1)
                 invoke(app.h,'Check synthetic draft')
                 checks+=1
-                r.lab.checked_wait(lambda:app.text(101)==f'SYNTH ALIVE {checks}',12)
+                r.lab.checked_wait(lambda:r.row_text(app,1)==f'SYNTH ALIVE {checks}',12)
                 if server.loads!=1:raise RuntimeError('Draft document unexpectedly reloaded')
                 idx=2+(minute%4)
                 stage='reader'
-                app.click(100+idx);r.lab.checked_wait(lambda:r.nav_ready(app,idx,5,picture),25)
+                r.click_row(app,idx);r.lab.checked_wait(lambda:r.nav_ready(app,idx,5,picture),25)
                 state=r.counter(app,False)
                 if state['protected']<1 or (minute>1 and state['reclaims']<1):
                     raise RuntimeError('Missing protection/reclaim evidence')

@@ -1,7 +1,7 @@
 use super::*;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
-    UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+    UI::Controls::{ShowScrollBar, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
 };
 thread_local! {static LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub fn set_light(v: bool) {
@@ -241,6 +241,77 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
     let dc = d.hDC;
     let mut r = d.rcItem;
     let s = |n| scale(h, n);
+    if id == LIST {
+        if d.itemID == u32::MAX {
+            return;
+        }
+        let row = d.itemID as usize;
+        let n = SendMessageW(d.hwndItem, LB_GETTEXTLEN, row, 0);
+        if !(0..=8192).contains(&n) {
+            return;
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        SendMessageW(d.hwndItem, LB_GETTEXT, row, buf.as_mut_ptr() as isize);
+        let picked = d.itemState & ODS_SELECTED != 0;
+        fill(dc, r, if picked { surface() } else { panel() });
+        if picked {
+            fill(
+                dc,
+                area(r.left, r.top + s(4), s(3), r.bottom - r.top - s(8)),
+                violet(),
+            );
+        }
+        if d.itemState & ODS_FOCUS != 0 {
+            DrawFocusRect(dc, &r);
+        }
+        r.left += s(10);
+        r.right -= s(6);
+        draw(
+            h,
+            dc,
+            &String::from_utf16_lossy(&buf[..n as usize]),
+            r,
+            14,
+            if picked { 600 } else { 400 },
+            ink_color(),
+            DT_LEFT,
+        );
+        return;
+    }
+    if (SUMMARY..SUMMARY + 4).contains(&id) {
+        fill(dc, r, bg());
+        round(dc, r, surface(), s(10));
+        let words = text(d.hwndItem);
+        let (heading, value) = words.split_once(": ").unwrap_or(("", &words));
+        let split = (r.bottom * 2 / 5).max(s(15));
+        let x = s(11);
+        draw(
+            h,
+            dc,
+            heading,
+            area(x, 0, r.right - x - s(3), split),
+            11,
+            500,
+            dim(),
+            DT_LEFT,
+        );
+        draw(
+            h,
+            dc,
+            value,
+            area(x, split - s(1), r.right - x - s(3), r.bottom - split),
+            16,
+            600,
+            if id == SUMMARY { violet() } else { ink_color() },
+            DT_LEFT,
+        );
+        return;
+    }
+    if id == FILTER_LABEL {
+        fill(dc, r, bg());
+        draw(h, dc, &text(d.hwndItem), r, 13, 550, dim(), DT_LEFT);
+        return;
+    }
     let x = r.right / 2;
     let y = r.bottom / 2;
     let (active, office, loading) = DISPLAY.with_borrow(|p| (p.active, p.office, p.loading));
@@ -335,19 +406,17 @@ unsafe fn button(h: HWND, d: &DRAWITEMSTRUCT) {
         _ => {
             let tab = (TAB..TAB + TABS).contains(&id);
             if tab && DISPLAY.with_borrow(|p| p.mode == 2) {
-                let name = text(d.hwndItem);
-                let num = DISPLAY.with_borrow(|p| if p.active == id - TAB { "●" } else { "○" });
+                let pos = GetPropW(d.hwndItem, wide("NEXORA.LogicalTabIndex").as_ptr()) as usize;
                 draw(
                     h,
                     dc,
-                    num,
+                    &format!("{pos:02}"),
                     r,
-                    20,
-                    600,
+                    14,
+                    if selected { 700 } else { 500 },
                     if selected { violet() } else { dim() },
                     DT_CENTER,
                 );
-                let _ = name;
                 return;
             }
             if tab {
@@ -561,6 +630,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
             SetDCBrushColor(dc, panel());
             return GetStockObject(DC_BRUSH) as isize;
         }
+        WM_MEASUREITEM if w == LIST => {
+            (*(l as *mut MEASUREITEMSTRUCT)).itemHeight = scale(h, 30) as u32;
+            return 1;
+        }
         WM_DRAWITEM => {
             button(h, &*(l as *const DRAWITEMSTRUCT));
             return 1;
@@ -587,6 +660,7 @@ pub unsafe fn init(h: HWND) {
         (SEARCH, ""),
         (REPORT, ""),
         (LIST, ""),
+        (FILTER_LABEL, "Фильтр списка"),
         (EXIT_PAGE, "К странице"),
         (STRIP_PREV, "‹"),
         (STRIP_NEXT, "›"),
@@ -598,28 +672,38 @@ pub unsafe fn init(h: HWND) {
         (QUICK3, "Закладка"),
     ]
     .into_iter()
+    .chain((0..4).map(|i| (SUMMARY + i, "")))
     .chain((0..ACTIONS).map(|i| (ACTION + i, "Действие")))
     .chain((0..7).map(|i| (SECTION + i, section_name(i))))
     .chain((0..TABS).flat_map(|i| [(TAB + i, "Вкладка"), (CLOSE + i, "Закрыть")]))
     {
         let edit = matches!(id, ADDRESS | SEARCH | REPORT);
+        let caption = id == FILTER_LABEL || (SUMMARY..SUMMARY + 4).contains(&id);
         CreateWindowExW(
             0,
             wide(if edit {
                 "EDIT"
             } else if id == LIST {
                 "LISTBOX"
+            } else if caption {
+                "STATIC"
             } else {
                 "BUTTON"
             })
             .as_ptr(),
             wide(name).as_ptr(),
             WS_CHILD
-                | WS_TABSTOP
-                | if id == REPORT {
+                | if caption { 0 } else { WS_TABSTOP }
+                | if caption {
+                    13 /* SS_OWNERDRAW */
+                } else if id == REPORT {
                     WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32
                 } else if id == LIST {
-                    WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32
+                    WS_VSCROLL
+                        | LBS_NOTIFY as u32
+                        | LBS_NOINTEGRALHEIGHT as u32
+                        | LBS_HASSTRINGS as u32
+                        | LBS_OWNERDRAWFIXED as u32
                 } else if edit {
                     ES_AUTOHSCROLL as u32
                 } else {
@@ -704,8 +788,20 @@ pub unsafe fn arrange(app: &App) {
     let tight = app.prefs.appearance.layout == 2;
     let scroll = app.tabs.len() > g.count;
     let tw = ((w - if scroll { 236 } else { 174 }) / n.max(1) as i32).clamp(48, 198);
+    // A native client can associate a recycled visible tab with logical order without
+    // disclosing any private title/URL. Opaque handles are not pointers; zero means absent.
+    let index_property = wide("NEXORA.LogicalTabIndex");
     for i in 0..TABS {
         let visible = i < n;
+        let child = GetDlgItem(h, (TAB + i) as i32);
+        let index = if visible { offset + i + 1 } else { 0 };
+        if GetPropW(child, index_property.as_ptr()) as usize != index {
+            if index == 0 {
+                RemovePropW(child, index_property.as_ptr());
+            } else {
+                SetPropW(child, index_property.as_ptr(), index as HANDLE);
+            }
+        }
         let (x, y, width) = if v {
             (6, 80 + i as i32 * (g.row + 4), g.side - 12)
         } else {
@@ -833,38 +929,129 @@ pub unsafe fn arrange(app: &App) {
     let acts = actions(app);
     let cols = if pw >= 580 { 3 } else { 2 };
     let actions_height = acts.len().div_ceil(cols) as i32 * (row_h + 5);
-    let controls_top = top + ch - actions_height - 12;
+    let resources = page == Page::Resources;
+    let summary = settings || resources;
+    let summaries: Vec<(&str, String)> = if settings {
+        vec![
+            ("Раздел", section_name(app.native.section).into()),
+            (
+                "Оформление",
+                ["Тёмное", "Светлое", "Системное"][app.prefs.appearance.theme.min(2) as usize]
+                    .into(),
+            ),
+        ]
+    } else if resources {
+        vec![
+            (
+                "Режим",
+                if app.custom && app.office {
+                    "Custom"
+                } else if app.office {
+                    "Office Lite"
+                } else {
+                    "Balanced"
+                }
+                .into(),
+            ),
+            (
+                "Контроллеры",
+                app.tabs
+                    .iter()
+                    .filter(|t| t.view.is_some())
+                    .count()
+                    .to_string(),
+            ),
+            (
+                "Сайты защищены",
+                app.tabs
+                    .iter()
+                    .filter(|t| t.view.is_some() && !t.reader)
+                    .count()
+                    .to_string(),
+            ),
+            (
+                "Выгружены",
+                app.tabs
+                    .iter()
+                    .filter(|t| t.life.state == State::Discarded)
+                    .count()
+                    .to_string(),
+            ),
+        ]
+    } else {
+        vec![]
+    };
+    let card_h = if small { 42 } else { 51 };
+    let card_w = (pw / summaries.len().max(1) as i32).min(if settings { 230 } else { 320 });
+    for i in 0..4 {
+        if let Some((name, value)) = summaries.get(i) {
+            label(
+                GetDlgItem(h, (SUMMARY + i) as i32),
+                &format!("{name}: {value}"),
+            );
+        }
+        put(
+            SUMMARY + i,
+            px + i as i32 * card_w,
+            top + 76,
+            card_w - 6,
+            card_h,
+            summary && i < summaries.len(),
+        );
+    }
+    let bottom = top + ch - 12;
+    let start = top + 76 + if summary { card_h + 8 } else { 0 };
+    let report_h = if settings {
+        (bottom - start - actions_height - 8).clamp(0, if pw < 540 { 144 } else { 104 })
+    } else if resources {
+        ((bottom - start - actions_height - 44) / 3).clamp(54, 128)
+    } else {
+        34
+    };
+    let action_top = if settings {
+        start + report_h + 6
+    } else if resources {
+        bottom - report_h - actions_height - 8
+    } else {
+        bottom - actions_height
+    };
     for i in 0..ACTIONS {
         let col = i % cols;
         let row = i / cols;
         put(
             ACTION + i,
             px + col as i32 * (pw / cols as i32),
-            controls_top + row as i32 * (row_h + 5),
+            action_top + row as i32 * (row_h + 5),
             pw / cols as i32 - 5,
             row_h,
             contained && i < acts.len(),
         );
     }
     let searchable = contained && !settings;
-    put(SEARCH, px, top + 76, pw, 30, searchable);
-    let report_height = if page == Page::Resources {
-        ((controls_top - top - 122) / 2).max(48)
-    } else if settings {
-        (controls_top - top - 90).max(0)
-    } else {
-        36
-    };
-    let ry = if settings { top + 80 } else { top + 112 };
-    put(REPORT, px, ry, pw, report_height, contained);
+    let labelw = if small { 91 } else { 110 };
+    put(FILTER_LABEL, px, start, labelw, 30, searchable);
+    put(SEARCH, px + labelw, start, pw - labelw, 30, searchable);
+    let list_y = start + if resources { 38 } else { report_h + 42 };
     put(
         LIST,
         px,
-        ry + report_height + 6,
+        list_y,
         pw,
-        (controls_top - ry - report_height - 12).max(0),
+        (action_top - list_y - 6).max(0),
         searchable,
     );
+    let report_y = if settings {
+        start
+    } else if resources {
+        bottom - report_h
+    } else {
+        start + 35
+    };
+    put(REPORT, px, report_y, pw, report_h, contained);
+    // Word wrapping and keyboard scrolling are retained; short panels have no decorative scrollbar.
+    if contained {
+        ShowScrollBar(GetDlgItem(h, REPORT as i32), SB_VERT, resources.into());
+    }
     if let Some(view) = &app.current().view {
         let _ = view.ctrl.SetBounds(windows::Win32::Foundation::RECT {
             left: scale(h, g.web.x),

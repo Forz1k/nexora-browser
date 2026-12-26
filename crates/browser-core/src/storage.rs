@@ -49,6 +49,7 @@ impl TabDescriptor {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
+    pub startup_list: bool,
     pub layout: u8,
     pub width: u16,
     pub density: u8,
@@ -59,6 +60,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            startup_list: false,
             layout: 0,
             width: 224,
             density: 0,
@@ -71,6 +73,7 @@ impl Default for Appearance {
 impl Appearance {
     pub fn validated(self) -> Self {
         Self {
+            startup_list: self.startup_list,
             layout: if self.layout <= 2 { self.layout } else { 0 },
             width: if (160..=360).contains(&self.width) {
                 self.width

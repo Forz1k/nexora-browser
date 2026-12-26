@@ -36,7 +36,10 @@ pub const RESET_DESIGN: usize = 82;
 pub const SYSTEM_THEME: usize = 83;
 pub const EXPORT: usize = 84;
 pub const FIND_DOCUMENT: usize = 85;
+pub const STARTUP: usize = 86;
 pub const SECTION: usize = 360;
+pub const SUMMARY: usize = 91;
+pub const FILTER_LABEL: usize = 95;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum Page {
     #[default]
@@ -97,6 +100,7 @@ pub fn actions(app: &App) -> Vec<(usize, &'static str)> {
                 (ENGINE, "Поисковик…"),
                 (BOOKMARKS, "Быстрые ссылки"),
                 (TAB_SEARCH, "Вкладки сессии"),
+                (STARTUP, "Стартовый экран"),
             ],
             1 => vec![
                 (HORIZONTAL, "Сверху"),
@@ -159,7 +163,7 @@ pub fn actions(app: &App) -> Vec<(usize, &'static str)> {
 fn settings_detail(a: &App) -> String {
     let p = &a.prefs.appearance;
     match a.native.section{
- 0=>format!("Поисковик: {}.\r\nСессия восстанавливается без загрузки сайтов. Открытие страницы требует выбора вкладки.\r\nБыстрые ссылки на стартовой странице берутся из ваших закладок.",["Google","DuckDuckGo","Bing"].get(a.prefs.search as usize).unwrap_or(&"Google")),
+ 0=>format!("Поисковик: {}. Стартовый экран: {}.\r\nСессия восстанавливается без загрузки сайтов. Открытие страницы требует выбора вкладки.\r\nБыстрые ссылки на стартовой странице берутся из ваших закладок.",["Google","DuckDuckGo","Bing"].get(a.prefs.search as usize).unwrap_or(&"Google"),if p.startup_list{"список вкладок"}else{"последняя вкладка"}),
  1=>format!("Вкладки: {}. Ширина панели: {} DIP.\r\nCtrl+1…8 выбирает вкладку, Ctrl+9 — последнюю. Ctrl+Tab переключает по порядку.\r\nВ списке доступны поиск, переход и перемещение. Перетаскивание и средняя кнопка работают на заголовке вкладки.",["сверху","слева","узкая панель"][p.layout.min(2) as usize],p.width),
  2=>format!("Тема: {}. Акцент {} из 6. Плотность: {}.\r\nСокращение движения: {}. В этой версии нет постоянно работающих анимаций.\r\nСистемная высокая контрастность имеет приоритет над палитрой.",["тёмная","светлая","системная"][p.theme.min(2) as usize],p.accent+1,["обычная","компактная","свободная"][p.density.min(2) as usize],if p.reduced_motion{"включено"}else{"выключено"}),
  3=>format!("Режим: {:?}. Пользовательский бюджет: {}.\r\nБюджет мягкий; порог относится только к подходящим неизменяемым карточкам.\r\nОбычные сайты автоматически не выгружаются. ¹Нажатие переключает Office Lite / Balanced.",a.mode(),a.custom_warm),
@@ -193,12 +197,21 @@ unsafe fn entries(a: &App) -> Vec<(Item, String)> {
             .map(|(i, t)| {
                 let title = row_title(t);
                 let name = if a.native.page == Page::Resources {
-                    format!(
-                        "{} · {}   |   {:?}   |   {}",
-                        i + 1,
-                        title,
-                        t.life.state,
-                        if t.life.protection.pinned {
+                    if t.url.is_empty() && !t.reader && t.view.is_none() {
+                        format!("{} · Домашняя страница   ·   WebView не запущен", i + 1)
+                    } else {
+                        let state = match t.life.state {
+                            State::Uninitialized => "не открыта",
+                            State::Loading => "загрузка",
+                            State::Active => "открыта",
+                            State::Background => "в фоне",
+                            State::Suspended => "приостановлена",
+                            State::Discarded => "выгружена",
+                            State::Restoring => "восстановление",
+                            State::Failed => "ошибка",
+                            State::Closing => "закрывается",
+                        };
+                        let guard = if t.life.protection.pinned {
                             "закреплена"
                         } else if t.flight.is_some() {
                             "ожидание"
@@ -206,8 +219,9 @@ unsafe fn entries(a: &App) -> Vec<(Item, String)> {
                             "сайт защищён"
                         } else {
                             "локальная справка"
-                        }
-                    )
+                        };
+                        format!("{} · {}   ·   {}   ·   {}", i + 1, title, state, guard)
+                    }
                 } else {
                     format!(
                         "{}   {}{}",
@@ -355,6 +369,10 @@ impl App {
         }
         let row = || selected(self.h);
         match c {
+            STARTUP => {
+                self.prefs.appearance.startup_list = !self.prefs.appearance.startup_list;
+                self.dirty();
+            }
             EXPORT => self.export_appearance(),
             EXIT_PAGE => self.exit_page(true),
             SETTINGS | APPEARANCE | PROFILE_PAGE => {
