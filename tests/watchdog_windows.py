@@ -3,6 +3,7 @@ Reads no desktop/clipboard, uses only exact subprocess windows and a benign loop
 This test is not a substitute for the release-binary GUI suite or client Windows QA.
 """
 import contextlib
+import hashlib
 import http.server
 import json
 import os
@@ -20,11 +21,16 @@ def main():
     def record(name,expected):
         records[name]="PASS" if expected else "FAIL"
         (out/"watchdog-v04.json").write_text(json.dumps(records,indent=2),encoding="utf-8")
+        print("V04_WATCHDOG "+json.dumps({"case":name,"status":records[name]}),flush=True)
         if not expected:raise AssertionError(name)
     built=subprocess.run(["cargo","test","--locked","-p","nexora","--bin","nexora","--no-run","--message-format=json"],
         check=True,capture_output=True,text=True)
     exes=[v["executable"] for line in built.stdout.splitlines() if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v["target"]["name"]=="nexora" and v["profile"]["test"]]
     if len(exes)!=1:raise RuntimeError("exact test executable missing")
+    def identity():
+        with open(exes[0],"rb") as stream:return hashlib.file_digest(stream,"sha256").hexdigest()
+    before_hash=identity()
+    print("V04_WATCHDOG_TEST_EXE_BEFORE="+before_hash,flush=True)
     class Fixture(http.server.BaseHTTPRequestHandler):
         count=0
         def log_message(self,*args):pass
@@ -98,4 +104,10 @@ def main():
                 record(case+" stale completion after retry left newer document intact",Fixture.count==before+1)
     finally:
         server.shutdown();server.server_close()
+        after_hash=identity()
+        statuses=[v for k,v in records.items() if k!="scope"]
+        print("V04_WATCHDOG_TEST_EXE_AFTER="+after_hash,flush=True)
+        print("V04_WATCHDOG_SUMMARY "+json.dumps({"expected":12,"executed":len(statuses),"passed":statuses.count("PASS"),"identity_stable":before_hash==after_hash}),flush=True)
+    if len(statuses)!=12 or statuses.count("PASS")!=12 or before_hash!=after_hash:
+        raise AssertionError("incomplete or changed fault-instrumented executable")
 if __name__=="__main__":main()

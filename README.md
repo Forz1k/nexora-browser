@@ -1,6 +1,8 @@
 > **0.4 native design · private qualification candidate.** Source branch only, not a public release. See [native design scope and evidence](specs/004-native-design/spec.md).
 
-# NEXORA Browser 0.3
+# NEXORA Browser 0.4
+
+The menu switches between top tabs and two sidebar layouts. Ctrl+I opens the native Resource Center. Settings → General can start in a local tab list without loading sites. Appearance changes apply to the existing native window. Ctrl+F opens in-page search when supported by the installed WebView2 runtime.
 
 V0.3: [Resource Engine](specs/003-resource-engine/ADR-001.md) · [Qualification](benchmarks/RESOURCE_LAB.md). Private QA, not release-approved.
 

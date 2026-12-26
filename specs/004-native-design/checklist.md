@@ -5,5 +5,5 @@
 - [ ] Inspect original own-window frames at actual hosted DPI; attach the corresponding binary hashes.
 - [ ] Require green renderer, storage, lifecycle and capture regressions on exact branch and temporary merge.
 - [ ] Qualify retained drafts and 60-minute trace separately.
-- [ ] Independently qualify IME, Narrator and mixed physical DPI on a client. No owner-machine test is authorized.
+- [ ] Independently qualify IME, Narrator and mixed physical DPI on a client. Any narrowly scoped owner-authorized smoke must be reported separately and is not equivalent to this matrix.
 - [ ] Product release NOT APPROVED.
