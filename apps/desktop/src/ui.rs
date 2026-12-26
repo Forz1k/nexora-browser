@@ -140,6 +140,12 @@ pub struct Paint {
     pub empty_marks: bool,
 }
 thread_local! {static DISPLAY:RefCell<Paint>=RefCell::new(Paint::default());}
+// The ID of a native button is a recycled slot, never a document identity. Capture
+// the displayed TabId when Windows delivers BN_CLICKED; never resolve a stale slot later.
+thread_local! {static TAB_BINDINGS:std::cell::Cell<[Option<u64>;TABS]>=const{std::cell::Cell::new([None;TABS])};}
+fn bound_id(slot: usize) -> Option<u64> {
+    TAB_BINDINGS.get().get(slot).copied().flatten()
+}
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -606,7 +612,25 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
         }
         WM_COMMAND => {
             let id = w & 0xffff;
-            if id == ADDRESS {
+            let tab_slot = if (TAB..TAB + TABS).contains(&id) {
+                Some((id - TAB, false))
+            } else if (CLOSE..CLOSE + TABS).contains(&id) {
+                Some((id - CLOSE, true))
+            } else {
+                None
+            };
+            if let Some((slot, close)) = tab_slot {
+                let child = GetDlgItem(h, id as i32);
+                if (w >> 16) == 0
+                    && !child.is_null()
+                    && (l == 0 || l as HWND == child)
+                    && IsWindowVisible(child) != 0
+                {
+                    if let Some(id) = bound_id(slot) {
+                        emit(h, Event::BoundTab(id, close));
+                    }
+                }
+            } else if id == ADDRESS {
                 if matches!(w >> 16, 0x100 | 0x200) {
                     emit(h, Event::Focus)
                 }
@@ -790,6 +814,13 @@ pub unsafe fn arrange(app: &App) {
     let tw = ((w - if scroll { 236 } else { 174 }) / n.max(1) as i32).clamp(48, 198);
     // A native client can associate a recycled visible tab with logical order without
     // disclosing any private title/URL. Opaque handles are not pointers; zero means absent.
+    TAB_BINDINGS.set(std::array::from_fn(|slot| {
+        if slot < n {
+            app.tabs.get(offset + slot).map(|t| t.id)
+        } else {
+            None
+        }
+    }));
     let index_property = wide("NEXORA.LogicalTabIndex");
     for i in 0..TABS {
         let visible = i < n;
@@ -1088,9 +1119,7 @@ pub unsafe fn tab_input(app: &mut App, m: &MSG) -> bool {
     } else {
         None
     };
-    let id = slot
-        .and_then(|s| app.tabs.get(app.offset() + s))
-        .map(|t| t.id);
+    let id = slot.and_then(bound_id);
     if m.message == WM_LBUTTONUP {
         if let Some((from, x, y)) = DRAG.take() {
             ReleaseCapture();

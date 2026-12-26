@@ -49,6 +49,7 @@ enum Event {
     Quit,
     Tick(usize),
     Command(usize),
+    BoundTab(u64, bool),
     SaveError,
     ExportResult(bool),
     InspectorReady(u32),
@@ -1050,8 +1051,6 @@ impl App {
                     self.retry(i)
                 }
             }
-            n if (CLOSE..CLOSE + TABS).contains(&n) => self.close(self.offset() + n - CLOSE),
-            n if (TAB..TAB + TABS).contains(&n) => self.select(self.offset() + n - TAB),
             _ => {}
         }
     }
@@ -1131,6 +1130,15 @@ impl App {
                 self.native.report = self.inspector();
             }
             Event::Command(c) => self.command(c),
+            Event::BoundTab(id, close) => {
+                if let Some(index) = self.locate(id) {
+                    if close {
+                        self.close(index)
+                    } else {
+                        self.select(index)
+                    }
+                }
+            }
             Event::Sound(k, playing) => {
                 if let Some(i) = self.matched(k) {
                     let t = &mut self.tabs[i];

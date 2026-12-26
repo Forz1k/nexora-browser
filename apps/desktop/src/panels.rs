@@ -545,7 +545,8 @@ impl App {
                 self.native.first.set(if c == STRIP_PREV {
                     old.saturating_sub(g.count)
                 } else {
-                    (old + g.count).min(self.tabs.len().saturating_sub(1))
+                    old.saturating_add(g.count)
+                        .min(self.tabs.len().saturating_sub(g.count))
                 });
             }
             _ => return false,

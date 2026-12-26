@@ -2,7 +2,7 @@ name: Native integrated 60 minute soak
 on:
   push:
     branches: [feature/v0.4-native-design]
-    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/design-soak.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'benchmarks/resource_soak.py']
+    paths: ['apps/**', 'crates/**', 'Cargo*', '.cargo/**', 'rust-toolchain*', 'tests/native.py', 'tests/tab_strip_stress_v04.py', 'benchmarks/design_compare.py', 'tests/requirements.txt', 'tests/inspector_v04.py', '.github/workflows/design-soak.yml', 'benchmarks/resource_lab.py', 'benchmarks/resource_protocol.py', 'benchmarks/protocol.py', 'benchmarks/run.py', 'benchmarks/resource_soak.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,4 +20,6 @@ jobs:
       - run: cargo build --locked --release -p nexora
       - run: |
           python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - name: Preflight the real 11-tab strip before starting the hour
+        run: python tests/tab_strip_stress_v04.py
       - run: python benchmarks/resource_soak.py --minutes 60

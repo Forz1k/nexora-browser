@@ -74,9 +74,11 @@ pub fn layout(w: i32, h: i32, mode: u8, requested_width: u16, density: u8) -> La
 }
 pub fn anchored(start: usize, active: usize, len: usize, count: usize, follow: bool) -> usize {
     let count = count.max(1);
-    let start = start.min(len.saturating_sub(1));
-    if follow && (active < start || active >= start + count) {
-        active / count * count
+    let last = len.saturating_sub(count);
+    let start = start.min(last);
+    let active = active.min(len.saturating_sub(1));
+    if follow && (active < start || active >= start.saturating_add(count)) {
+        (active / count * count).min(last)
     } else {
         start
     }
@@ -128,10 +130,16 @@ mod tests {
                 for c in 1..=ROWS {
                     let o = anchored(0, i, len, c, true);
                     assert!((o..o + c).contains(&i));
+                    assert_eq!((len - o).min(c), len.min(c));
                 }
             }
         }
         assert_eq!(anchored(24, 0, 100, 6, false), 24);
+        assert_eq!(anchored(0, 10, 11, 5, true), 6);
+        assert_eq!(anchored(6, 9, 11, 5, true), 6);
+        assert_eq!(anchored(5, 5, 6, 5, true), 1);
+        assert_eq!(anchored(999, 0, 11, 5, false), 6);
+        assert_eq!(anchored(999, 0, 0, 5, false), 0);
     }
     #[test]
     fn chrome_label_does_not_spoof_origin() {
