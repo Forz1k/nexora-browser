@@ -35,6 +35,7 @@ pub const WIDTH: usize = 81;
 pub const RESET_DESIGN: usize = 82;
 pub const SYSTEM_THEME: usize = 83;
 pub const EXPORT: usize = 84;
+pub const FIND_DOCUMENT: usize = 85;
 pub const SECTION: usize = 360;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum Page {

@@ -80,6 +80,7 @@ fn shortcut(k: u32, ctrl: bool, alt: bool, shift: bool) -> Option<usize> {
     if ctrl {
         return match k {
             49..=57 => Some(SHORTCUT_TAB + (k - 49) as usize),
+            70 => Some(FIND_DOCUMENT),
             76 => Some(FIND),
             84 if shift => Some(REOPEN),
             84 => Some(ADD),
@@ -804,7 +805,23 @@ impl App {
                 SetFocus(self.edit);
                 SendMessageW(self.edit, 0xb1, 0, -1);
             }
-            FOCUS => {
+            FIND_DOCUMENT => {
+                if matches!(
+                    self.native.page,
+                    Page::Tabs | Page::Resources | Page::Bookmarks | Page::History
+                ) {
+                    SetFocus(GetDlgItem(self.h, SEARCH as i32));
+                } else if self.native.page == Page::Document {
+                    if let (Some(v), Some(env)) = (&self.current().view, &self.env) {
+                        if v.find_bar(env, self.hwnd(), self.key(i)).is_err() {
+                            self.note = "Поиск на странице недоступен в этом Runtime".into();
+                        }
+                    } else {
+                        self.note = "Сначала откройте страницу".into();
+                    }
+                }
+            }
+            FOCUS if self.native.page == Page::Document => {
                 if let Some(v) = &self.current().view {
                     let _ = v
                         .ctrl
@@ -1152,7 +1169,7 @@ impl App {
                 self.note = "Не удалось сохранить сессию. Проверьте доступ к диску".into()
             }
             Event::Accelerator(k, c) => {
-                if self.matched(k) == Some(self.index) {
+                if self.native.page == Page::Document && self.matched(k) == Some(self.index) {
                     self.command(c)
                 }
             }
@@ -1671,6 +1688,7 @@ unsafe fn run(args: Vec<String>) {
                 Some(SUBMIT)
             } else if key == 9
                 && msg.hwnd == app.edit
+                && app.native.page == Page::Document
                 && GetKeyState(17) >= 0
                 && app.current().view.is_some()
             {
