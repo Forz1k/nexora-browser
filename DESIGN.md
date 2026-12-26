@@ -26,3 +26,12 @@ The interface uses Segoe UI on an opaque GDI surface. The mark is a two-stroke N
 Focus is indicated by the edit outline or button underline. The address and buttons retain native accessibility roles. Narrow windows have a minimum size. Per-monitor DPI change resizes controls and fonts. Verify mixed monitors, IME candidate positioning, screen readers and 125–150% scaling independently. No animation to suppress in reduced-motion mode.
 
 Future layout sketch only. A left rail would hold workspaces, search and a scrollable vertical tab list beside the same child rectangle. This depends on tab virtualization, active-item visibility and keyboard traversal. Light and high contrast themes need separate contrast testing. Actual screenshots belong in the private QA package.
+
+## 0.2 native menu
+Меню lists any of the 100 tab slots and opens recent tab, bookmarks, history,
+profile, search-provider and theme actions. Ctrl+Shift+T reopens the most recently
+closed safe URL without replaying POST or restoring page state. Ctrl+B/H show
+bookmarks/history. For a local substring filter type text into the address edit,
+then press Ctrl+B/H without submitting; this does not contact a search service.
+Themes update native GDI colors without a second renderer. DPI, IME candidate
+placement and assistive technology remain client-Windows acceptance items.

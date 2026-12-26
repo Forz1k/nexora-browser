@@ -7,10 +7,14 @@ $os = Get-CimInstance Win32_OperatingSystem
 $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
 $graphics = @(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,CurrentHorizontalResolution,CurrentVerticalResolution)
 $diskType = $null
+$diskBus = $null
+$diskSizeGiB = $null
 try {
     $disk = Get-Partition -DriveLetter $env:SystemDrive[0] | Get-Disk
-    $media = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq $disk.Number } | Select-Object -First 1
-    if ($media) { $diskType = [string]$media.MediaType }
+    $diskBus = [string]$disk.BusType
+    $diskSizeGiB = [math]::Round($disk.Size / 1GB, 1)
+    $media = @(Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$disk.Number -and $_.FriendlyName -eq $disk.FriendlyName })
+    if ($media.Count -eq 1) { $diskType = [string]$media[0].MediaType }
 } catch { $diskType = $null }
 $dpi = $null
 try {
@@ -24,14 +28,22 @@ foreach ($key in @('HKLM:\SOFTWARE\WOW6432Node','HKCU:\SOFTWARE','HKLM:\SOFTWARE
     $runtime = (Get-ItemProperty "$key\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -Name pv -ErrorAction SilentlyContinue).pv
     if ($runtime) { break }
 }
+$version = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
 $info = [ordered]@{
     CPU = $cpu
     RAMMiB = [math]::Round($ram / 1MB)
+    VisibleRAMMiB = [math]::Round($os.TotalVisibleMemorySize / 1024)
+    AvailableRAMMiBAtCollection = [math]::Round($os.FreePhysicalMemory / 1024)
     Windows = $os.Caption
     OSVersion = $os.Version
     Build = $os.BuildNumber
+    BuildRevision = $version.UBR
+    DisplayVersion = $version.DisplayVersion
     Architecture = $os.OSArchitecture
     SystemDriveType = $diskType
+    SystemDriveBus = $diskBus
+    SystemDriveSizeGiB = $diskSizeGiB
+    DiskTypeConfidence = $(if ($diskType -and $diskType -ne "Unspecified") { "MatchedDiskNumberAndName" } else { "Unavailable" })
     GPU = $graphics
     SystemDPI = $dpi
     WebView2Version = $runtime

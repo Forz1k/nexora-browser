@@ -12,6 +12,26 @@ import win32ui
 from PIL import Image
 
 ctypes.windll.user32.SetProcessDPIAware()
+_send_timeout = ctypes.windll.user32.SendMessageTimeoutW
+_send_timeout.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t,
+                           ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+_send_timeout.restype = ctypes.c_ssize_t
+SMTO_ABORTIFHUNG = 2
+
+
+def send_bounded(hwnd, msg, wparam=0, lparam=0, timeout_ms=3000):
+    """Send only to a caller-verified QA control; pointer storage lives through reply."""
+    if not hwnd or not g.IsWindow(hwnd):
+        raise RuntimeError("QA control no longer exists")
+    buffer = ctypes.create_unicode_buffer(lparam) if isinstance(lparam, str) else None
+    ptr = ctypes.addressof(buffer) if buffer is not None else lparam
+    result = ctypes.c_size_t()
+    if not _send_timeout(hwnd, msg, wparam, ptr, SMTO_ABORTIFHUNG, timeout_ms,
+                         ctypes.byref(result)):
+        raise TimeoutError("QA control timed out or closed")
+    return result.value
+
+
 exe = pathlib.Path("target/release/nexora.exe").resolve()
 
 
@@ -46,13 +66,22 @@ class Browser:
         self.p = subprocess.Popen([exe, profile])
 
         def ready():
-            if self.p.poll() != None:
+            if self.p.poll() is not None:
                 raise RuntimeError(f"Exited {self.p.returncode:#x}")
             return visible(self.p.pid)
 
-        self.h = wait(ready)[0]
-        self.ms = round((time.perf_counter() - start) * 1000, 1)
-        self.edit = self.control(14)
+        try:
+            self.h = wait(ready)[0]
+            self.ms = round((time.perf_counter() - start) * 1000, 1)
+            self.edit = self.control(14)
+            if not self.edit:
+                raise RuntimeError("Address control missing")
+        except BaseException:
+            # Popen retains the original Windows process handle, not a name/PID lookup.
+            if self.p.poll() is None:
+                self.p.kill()
+                self.p.wait(timeout=5)
+            raise
 
     def control(self, i):
         return g.GetDlgItem(self.h, i)
@@ -60,21 +89,26 @@ class Browser:
     def text(self, i):
         h = self.control(i)
         b = ctypes.create_unicode_buffer(8193)
-        ctypes.windll.user32.SendMessageW(h, c.WM_GETTEXT, len(b), b)
+        send_bounded(h, c.WM_GETTEXT, len(b), ctypes.addressof(b))
         return b.value
 
     def click(self, i):
-        g.SendMessage(self.control(i), c.BM_CLICK, 0, 0)
+        send_bounded(self.control(i), c.BM_CLICK)
         time.sleep(0.09)
 
     def go(self, url):
-        g.SendMessage(self.edit, c.WM_SETTEXT, 0, url)
+        send_bounded(self.edit, c.WM_SETTEXT, 0, url)
         self.click(5)
 
     def close(self):
         if self.p.poll() is None:
             g.PostMessage(self.h, c.WM_CLOSE, 0, 0)
-            self.p.wait(timeout=30)
+            try:
+                self.p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(timeout=5)
+                raise RuntimeError("QA shell did not exit gracefully") from None
 
     def shot(self, file):
         l, t, r, b = g.GetWindowRect(self.h)

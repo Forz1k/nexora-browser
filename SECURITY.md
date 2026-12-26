@@ -9,3 +9,13 @@ The shell never promotes a page to a borderless fullscreen OS window. Clipboard 
 Report sensitive defects through GitHub private vulnerability reporting if available. Otherwise request a private contact channel without posting details. Do not attach account data, real addresses, tokens, dumps or profiles to public issues.
 
 Review security advisories before each candidate and after runtime changes. Keep Evergreen updates enabled, restart the application to adopt a new version and rerun the matrix. Stop testing untrusted sites when a relevant patch is unavailable. A future CEF build requires tracking upstream Chromium patches, rebuilding the entire sandboxed bundle and validating subprocess isolation before distribution. A signed installer, signed update manifests, verified rollback protection and independent testing are release gates.
+
+## 0.2 controls
+Before attachment: read back messaging, host objects, external drop, DevTools,
+context menus, script dialogs, autofill, password saving and browser accelerators.
+HTTP(S) top-level only; subframes may additionally use about:blank, about:srcdoc
+and HTTP(S)-origin blob URLs. API availability alone is not proof of enforcement.
+No handler in the production executable processes web messages. A separate QA-only
+example counts fixed events in an isolated profile, with positive and negative
+controls; it provides no OS actions. Downloads and popups remain blocked, since
+MOTW/reputation, target collision and opener isolation are not qualified.

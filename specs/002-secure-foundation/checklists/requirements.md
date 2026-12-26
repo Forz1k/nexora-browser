@@ -1,0 +1,6 @@
+- Verify selected tab and pins without replaying sites on startup.
+- Corrupt the current snapshot after clearing history. Check recovered state too.
+- Distinguish stale callbacks, obsolete environment, current controller and active navigation.
+- Keep host objects, external schemes, TLS exceptions, unqualified downloads and capture disabled.
+- Record all unavailable counters, profile isolation, warm cache, manager process coverage and sample count.
+- Do not publish private QA files, EXEs or host profiles to Git.

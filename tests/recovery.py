@@ -7,11 +7,12 @@ import time
 
 import psutil
 import server
-from native import Browser, c, g, wait
+from native import Browser, c, g, send_bounded, wait
 
 
 def run():
     output = pathlib.Path("qa/recovery.json")
+    output.parent.mkdir(exist_ok=True)
     results = {}
 
     def result(name, ok):
@@ -22,7 +23,7 @@ def run():
     s, url = server.start()
     a = Browser()
     try:
-        g.SendMessage(a.edit, c.WM_SETTEXT, 0, url + "/first")
+        send_bounded(a.edit, c.WM_SETTEXT, 0, url + "/first")
         g.PostMessage(a.edit, c.WM_KEYDOWN, 13, 0)
         wait(lambda: a.text(100) == "Nexora first", 30)
         result("enter key", True)
@@ -79,7 +80,13 @@ def run():
             )
         finally:
             a.close()
+    else:
+        results["missing runtime"] = "BLOCKED: existing process override"
+        output.write_text(json.dumps(results, indent=2))
     s.shutdown()
+    # A recorded failure or missing case must propagate through CI.
+    if len(results) != 6 or any(v != "PASS" for v in results.values()):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
