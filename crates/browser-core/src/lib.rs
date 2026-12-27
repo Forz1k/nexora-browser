@@ -1,4 +1,5 @@
 //! Platform-independent navigation, lifecycle and storage policy.
+pub mod appearance_handoff;
 pub mod resource;
 pub mod shield;
 mod storage;

@@ -1,0 +1,288 @@
+"""Exact synthetic local Studio ModeProfile import into owned Browser Settings.
+No network navigation, global input, owner profile or public screenshot."""
+import ctypes
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import stat
+import tempfile
+import time
+from unittest.mock import patch
+
+def run():
+    if os.name!="nt" or os.getenv("GITHUB_ACTIONS")!="true" or os.getenv("RUNNER_ENVIRONMENT")!="github-hosted":
+        raise SystemExit("NOT_RUN: disposable hosted Windows only")
+    from native import Browser,c,g,wp,wait,visible,send_bounded
+    import psutil
+    fixture=pathlib.Path("crates/browser-core/tests/fixtures/nexora-mode-export-v47.json").read_bytes()
+    fixture_hash=hashlib.sha256(fixture).hexdigest()
+    assert fixture_hash=="93a1f91581645af28a1f7c011809ffa7e59c3e616d0d39556d9405469f823346"
+    root=pathlib.Path(tempfile.mkdtemp(prefix="NexoraAppearanceV48-",dir=str(pathlib.Path(tempfile.gettempdir()).resolve()))).resolve()
+    selected=root/"mode.json";selected.write_bytes(fixture)
+    hostile=root/"invalid.json";hostile.write_bytes(fixture.replace(b'"schema": 1',b'"schema": 1, "command": "ignored"'))
+    assert json.loads(hostile.read_bytes()).get("command")=="ignored"
+    local=root/"Local profile"
+    current=local/"NexoraBrowser"/"Work"/"session.json"
+    current.parent.mkdir(parents=True,exist_ok=False)
+    initial={"version":4,"shield_enabled":True,"tabs":[{"kind":"home"}],"office":True,"active":0,"pinned":[True],
+        "history":["https://synthetic.invalid/history"],"bookmarks":["https://synthetic.invalid/bookmark"],"search":2,
+        "light":False,"custom":True,"warm":2,"appearance":{"startup_list":False,"layout":2,"width":264,"density":1,
+        "accent":2,"reduced_motion":False,"theme":0}}
+    # Match the exact existing tagged Home schema; no actual site is created.
+    before=json.dumps(initial,ensure_ascii=True,separators=(",",":")).encode()
+    current.write_bytes(before)
+    shell=None;results=[];phase="start";primary=None
+    # Raw GetDlgCtrlID/GetParent/GetWindow safely return 0 for absent controls.
+    # pywin32 GetDlgItem can raise when an outer Explorer dialog does not have
+    # the legacy direct edt1 control (modern common dialogs nest the edit).
+    user32=ctypes.windll.user32
+    hwnd_t=ctypes.c_void_p
+    get_id=user32.GetDlgCtrlID;get_id.argtypes=[hwnd_t];get_id.restype=ctypes.c_int
+    get_parent=user32.GetParent;get_parent.argtypes=[hwnd_t];get_parent.restype=hwnd_t
+    get_owner=user32.GetWindow;get_owner.argtypes=[hwnd_t,ctypes.c_uint];get_owner.restype=hwnd_t
+    def mark(name):
+        nonlocal phase
+        phase=name;print("MODE_IMPORT_PHASE "+name,flush=True)
+    def record(name,ok):
+        if not ok: raise AssertionError(name)
+        results.append(name);print("MODE_IMPORT_PASS "+name,flush=True)
+    def launch():
+        with patch.dict(os.environ,{"LOCALAPPDATA":str(local)}):
+            return Browser("--profile=Work")
+    def owned(hwnd):
+        return bool(shell is not None and shell.p.poll() is None and hwnd and g.IsWindow(hwnd) and
+                    wp.GetWindowThreadProcessId(hwnd)[1]==shell.p.pid)
+    def owned_modal(hwnd):
+        if not owned(hwnd) or g.GetClassName(hwnd)!="#32770":return False
+        # All modal operations require the original live process AND a
+        # GW_OWNER chain leading to its exact test shell, including nested
+        # common-dialog validation boxes. Never inspect a foreign dialog.
+        owner=get_owner(hwnd,4);seen={hwnd}
+        while owner and owner not in seen and owned(owner):
+            if owner==shell.h:return True
+            seen.add(owner);owner=get_owner(owner,4)
+        return False
+    def modals():
+        if shell is None or shell.p.poll() is not None:return []
+        return [h for h in visible(shell.p.pid,"#32770") if owned_modal(h)]
+    chooser_title="Выбрать локальный профиль оформления NEXORA"
+    preview_title="Импорт оформления NEXORA"
+    def dialog(title):
+        def unique():
+            found=[h for h in modals() if g.GetWindowText(h)==title]
+            return found[0] if len(found)==1 else None
+        return wait(unique,10)
+    def descendants(hwnd):
+        if not owned(hwnd):return []
+        children=[]
+        g.EnumChildWindows(hwnd,lambda child,_:children.append(child) or True,None)
+        return [h for h in children if owned(h)]
+    def is_active_control(hwnd):
+        return owned(hwnd) and g.IsWindowVisible(hwnd) and g.IsWindowEnabled(hwnd)
+    def child_by_id(hwnd,ident,cls):
+        matches=[h for h in descendants(hwnd) if get_id(h)==ident and g.GetClassName(h).casefold()==cls.casefold() and is_active_control(h)]
+        return matches[0] if len(matches)==1 else None
+    def post_click(hwnd):
+        if not is_active_control(hwnd) or g.GetClassName(hwnd).casefold()!="button":
+            raise AssertionError("exact owned enabled button not available")
+        g.PostMessage(hwnd,c.BM_CLICK,0,0)
+    def wait_closed(hwnd,title):
+        # Hidden is not sufficient. A recycled HWND with a different title
+        # also proves the original modal ended, not merely lost visibility.
+        wait(lambda:not owned(hwnd) or g.GetWindowText(hwnd)!=title,10)
+    def read_text(hwnd):
+        if not owned(hwnd):raise AssertionError("foreign text control")
+        # GetWindowText does NOT retrieve another process's child control
+        # text reliably, even for static text. Explicit bounded WM_GETTEXT.
+        buffer=ctypes.create_unicode_buffer(8193)
+        length=send_bounded(hwnd,c.WM_GETTEXT,len(buffer),ctypes.addressof(buffer))
+        if length>=len(buffer)-1:raise AssertionError("owned control text exceeded fixture bound")
+        return buffer.value
+    def safe_diagnostics():
+        # No captions, path values, control text, profile names or contents.
+        result=[]
+        for h in modals():
+            title=g.GetWindowText(h)
+            kind="chooser" if title==chooser_title else "preview" if title==preview_title else "other-owned-modal"
+            nodes=[]
+            for child in descendants(h)[:128]:
+                cls=g.GetClassName(child)
+                if cls in {"Edit","ComboBox","ComboBoxEx32","Button","#32770"}:
+                    parent=get_parent(child)
+                    nodes.append({"class":cls,"id":get_id(child),"parentId":get_id(parent) if parent and owned(parent) else None,
+                                  "visible":bool(g.IsWindowVisible(child)),"enabled":bool(g.IsWindowEnabled(child))})
+            result.append({"kind":kind,"controls":nodes})
+        print("MODE_IMPORT_DIAGNOSTICS="+json.dumps({"phase":phase,"modals":result},ensure_ascii=True),flush=True)
+    def open_settings():
+        g.PostMessage(shell.h,c.WM_COMMAND,44,0)
+        return wait(lambda:owned(shell.control(346)) and g.IsWindowVisible(shell.control(346)) and
+                    "Импорт профиля NEXORA" in shell.text(346),10)
+    def filename_control(pick):
+        # Identify ONLY the standard Explorer file-name subtree or legacy
+        # edt1, not the unrelated Search/Address edit. IDs from dlgs.h.
+        def is_filename(edit):
+            current=edit;seen=set()
+            while current and current!=pick and current not in seen and owned(current):
+                ident=get_id(current);cls=g.GetClassName(current).casefold()
+                if (current==edit and ident==1152) or (ident==1148 and cls in {"comboboxex32","combobox","edit"}):
+                    return True
+                seen.add(current);current=get_parent(current)
+            return False
+        candidates=[h for h in descendants(pick) if g.GetClassName(h).casefold()=="edit" and is_active_control(h) and is_filename(h)]
+        return candidates[0] if len(candidates)==1 else None
+    def pick_file(path=None,label="cancel"):
+        mark(label+":open-chooser")
+        post_click(shell.control(346))
+        pick=dialog(chooser_title)
+        if path is None:
+            mark(label+":actual-cancel")
+            post_click(wait(lambda:child_by_id(pick,2,"Button"),5));wait_closed(pick,chooser_title);return
+        mark(label+":locate-filename")
+        field=wait(lambda:filename_control(pick),5)
+        # Report only the bounded field class/ID, never typed file path.
+        print("MODE_IMPORT_FILENAME_CONTROL="+json.dumps({"id":get_id(field),"class":"Edit"}),flush=True)
+        expected=str(path.resolve())
+        mark(label+":set-filename")
+        if not send_bounded(field,c.WM_SETTEXT,0,expected):raise AssertionError("owned filename control rejected text")
+        if read_text(field)!=expected:raise AssertionError("owned filename readback mismatch")
+        # Trigger the normal edit change notification as needed for Explorer
+        # dialogs whose Open button was disabled; still click the actual
+        # native enabled button, never post a fabricated dialog result.
+        if not child_by_id(pick,1,"Button"):
+            send_bounded(field,c.EM_SETSEL,0,-1)
+            send_bounded(field,c.EM_REPLACESEL,0,expected)
+            if read_text(field)!=expected:raise AssertionError("filename edit notification readback mismatch")
+        print("MODE_IMPORT_FILENAME_VERIFIED=true",flush=True)
+        mark(label+":actual-open")
+        post_click(wait(lambda:child_by_id(pick,1,"Button"),5))
+        wait_closed(pick,chooser_title)
+        mark(label+":chooser-closed")
+    def read_preview():
+        mark("actual-preview")
+        preview=dialog(preview_title)
+        texts="\n".join(read_text(h) for h in descendants(preview) if g.GetClassName(h).casefold()=="static")
+        record("actual typed preview only",all(t in texts for t in ["тёмная","светлая","меньше движения","#9D87FF","#818CF8","#4F46C9","не точное совпадение"]) and
+               "Синтетический V47" not in texts and str(root) not in texts and "synthetic.invalid" not in texts)
+        # DM_GETDEFID high word DC_HASDEFID and id 2: safe default Cancel.
+        default=send_bounded(preview,0x400,0,0)
+        record("default cancel",(default&0xFFFF)==2 and ((default>>16)&0xFFFF)==0x534B)
+        return preview
+    try:
+        shell=launch()
+        open_settings()
+        record("native window no WebView child",not psutil.Process(shell.p.pid).children(recursive=True))
+        # Verify the actual new seventh native control fits bounded native min
+        # layout; no global mouse/keyboard injection required.
+        g.MoveWindow(shell.h,0,0,800,500,True)
+        def fits():
+            ids=range(340,347)
+            if not all(owned(shell.control(i)) and g.IsWindowVisible(shell.control(i)) for i in ids):return False
+            client=g.GetClientRect(shell.h)
+            boxes=[]
+            for i in ids:
+                l,t,r,b=g.GetWindowRect(shell.control(i))
+                x,y=g.ScreenToClient(shell.h,(l,t));right,bottom=g.ScreenToClient(shell.h,(r,b))
+                if not (0<=x<right<=client[2] and 0<=y<bottom<=client[3]):return False
+                boxes.append((x,y,right,bottom))
+            return all(not(min(a[2],b[2])>max(a[0],b[0]) and min(a[3],b[3])>max(a[1],b[1])) for i,a in enumerate(boxes) for b in boxes[:i])
+        record("all seven appearance controls fit small owned window",wait(fits,8))
+        g.MoveWindow(shell.h,0,0,1120,715,True)
+        pick_file()
+        wait(lambda:"Импорт отменён" in g.GetWindowText(shell.h))
+        record("file chooser cancellation preserves bytes",current.read_bytes()==before)
+        pick_file(hostile,"hostile")
+        mark("hostile:rejection")
+        wait(lambda:"Файл не принят" in g.GetWindowText(shell.h))
+        record("hostile schema rejected without preview",not any(g.GetWindowText(h)=="Импорт оформления NEXORA" for h in visible(shell.p.pid,"#32770")) and current.read_bytes()==before)
+        pick_file(selected,"valid-decline");preview=read_preview()
+        try:
+            with selected.open("r+b"):pass
+        except PermissionError:
+            record("preview holds exact source read-only pin",selected.read_bytes()==fixture)
+        else:
+            raise AssertionError("source unexpectedly writable during confirmation")
+        mark("valid-decline:actual-cancel")
+        post_click(wait(lambda:child_by_id(preview,2,"Button"),5));wait_closed(preview,preview_title)
+        wait(lambda:"Импорт отменён" in g.GetWindowText(shell.h))
+        record("declined appearance leaves prefs unchanged",current.read_bytes()==before and "тёмная" in shell.text(340) and "3 из 6" in shell.text(342))
+        pick_file(selected,"valid-apply");preview=read_preview()
+        mark("valid-apply:actual-confirm")
+        post_click(wait(lambda:child_by_id(preview,1,"Button"),5));wait_closed(preview,preview_title)
+        mark("valid-apply:await-durable-save")
+        wait(lambda:"светлая" in shell.text(340) and "1 из 6" in shell.text(342) and "включено" in shell.text(343),10)
+        wait(lambda:"Профиль оформления NEXORA сохранён" in g.GetWindowText(shell.h),12)
+        expected=json.loads(before)
+        expected["appearance"].update(theme=1,accent=0,reduced_motion=True)
+        expected["light"]=True
+        record("confirmed existing writer stored only appearance",json.loads(current.read_bytes())==expected)
+        record("source bytes and no runtime children unchanged",selected.read_bytes()==fixture and not psutil.Process(shell.p.pid).children(recursive=True))
+        frame=root/"synthetic-settings.png";shell.shot(frame)
+        frame_sha=hashlib.sha256(frame.read_bytes()).hexdigest()
+        mark("first-graceful-close")
+        shell.close();record("first exact process graceful exit",shell.p.returncode==0);shell=None
+        mark("reopen")
+        shell=launch();open_settings()
+        record("profile reopen restores actual theme and motion", "светлая" in shell.text(340) and "1 из 6" in shell.text(342) and "включено" in shell.text(343) and json.loads(current.read_bytes())==expected)
+        record("reopen no engine",not psutil.Process(shell.p.pid).children(recursive=True))
+        mark("reopen-graceful-close")
+        shell.close();record("reopen graceful exit",shell.p.returncode==0);shell=None
+        receipt={"source":os.getenv("GITHUB_SHA"),"fixtureSha256":fixture_hash,"frameSha256":frame_sha,"physical":False,
+                 "checks":results,"count":len(results),"tabStateUnchanged":True,"noEngine":True,"sourceUnchanged":True}
+    except BaseException as error:
+        primary=error
+        print("MODE_IMPORT_PRIMARY_FAILURE="+json.dumps({"phase":phase,"type":type(error).__name__}),flush=True)
+        try:safe_diagnostics()
+        except Exception as diagnostic_error:
+            print("MODE_IMPORT_DIAGNOSTICS_ERROR="+type(diagnostic_error).__name__,flush=True)
+        raise
+    finally:
+        cleanup_errors=[]
+        if shell is not None:
+            # Cancel/dismiss only exact owned #32770s. Never accept a
+            # modal or post global input to get the test through a failure.
+            if shell.p.poll() is None:
+                try:
+                    deadline=time.monotonic()+3
+                    while time.monotonic()<deadline and (dialogs:=modals()):
+                        # Most nested/latest modal first. WM_CLOSE never
+                        # approves the import; the application defaults cancel.
+                        for h in reversed(dialogs):
+                            if owned_modal(h):g.PostMessage(h,c.WM_CLOSE,0,0)
+                        time.sleep(.15)
+                    shell.close()
+                    if shell.p.returncode!=0:raise RuntimeError("owned cleanup exit code was not zero")
+                    print("MODE_IMPORT_CLEANUP_GRACEFUL=true",flush=True)
+                except BaseException as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
+                    # Browser.close may already have killed its exact held
+                    # process. Never report a forced exit as a successful QA.
+                    if shell.p.poll() is None:
+                        try:shell.p.kill();shell.p.wait(timeout=5)
+                        except BaseException as kill_error:cleanup_errors.append(kill_error)
+                    print("MODE_IMPORT_CLEANUP_GRACEFUL=false",flush=True)
+            if shell.p.poll() is None:cleanup_errors.append(RuntimeError("exact owned process remains"))
+        try:
+            # One exact fresh test root only; do not follow a redirected
+            # fixture, or erase data while the test process remains live.
+            if shell is not None and shell.p.poll() is None:raise AssertionError("live owned process prevents scratch cleanup")
+            if os.lstat(root).st_file_attributes&stat.FILE_ATTRIBUTE_REPARSE_POINT:raise AssertionError("redirected QA root")
+            for parent,dirs,files in os.walk(root,followlinks=False):
+                for name in dirs+files:
+                    info=os.lstat(pathlib.Path(parent)/name)
+                    if info.st_file_attributes&stat.FILE_ATTRIBUTE_REPARSE_POINT:raise AssertionError("redirected QA scratch")
+            shutil.rmtree(root)
+            if root.exists():raise AssertionError("owned scratch remains")
+            print("MODE_IMPORT_OWNED_SCRATCH_REMOVED=true",flush=True)
+        except BaseException as cleanup_error:
+            cleanup_errors.append(cleanup_error)
+            print("MODE_IMPORT_OWNED_SCRATCH_REMOVED=false",flush=True)
+        for cleanup_error in cleanup_errors:
+            print("MODE_IMPORT_CLEANUP_ERROR="+type(cleanup_error).__name__,flush=True)
+        if cleanup_errors and primary is None:raise RuntimeError("owned cleanup failed") from cleanup_errors[0]
+    receipt["ownedScratchRemoved"]=True
+    print("NEXORA_MODE_HANDOFF_RESULT="+json.dumps(receipt,ensure_ascii=True),flush=True)
+
+if __name__=="__main__":
+    run()

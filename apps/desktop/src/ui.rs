@@ -11,6 +11,9 @@ thread_local! {static HIGH:std::cell::Cell<bool>=const{std::cell::Cell::new(fals
 pub fn is_light() -> bool {
     LIGHT.get()
 }
+pub fn system_light() -> bool {
+    SYSTEM_LIGHT.get()
+}
 pub unsafe fn platform_colors() {
     use windows_sys::Win32::{
         System::Registry::*,
@@ -71,10 +74,8 @@ fn dim() -> u32 {
     pal(0xbeada7, 0x705d53, COLOR_WINDOWTEXT)
 }
 fn violet() -> u32 {
-    const D: [u32; 6] = [0xf88c81, 0xaedc70, 0x98baff, 0xfbaabf, 0xe7d56a, 0xe7a6fa];
-    const L: [u32; 6] = [0xc9464f, 0x48620c, 0x16478f, 0x921b63, 0x725700, 0x852f80];
-    let i = ACC.get().min(5);
-    pal(D[i], L[i], COLOR_HOTLIGHT)
+    let palette = browser_core::appearance_handoff::ACCENT_PALETTES[ACC.get().min(5)];
+    pal(palette.dark, palette.light, COLOR_HOTLIGHT)
 }
 fn rule_color() -> u32 {
     pal(0x4a3834, 0xd4cdc9, COLOR_WINDOWFRAME)

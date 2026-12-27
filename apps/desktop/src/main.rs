@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod appearance_handoff;
 mod design;
 mod panels;
 use panels::*;
@@ -1262,6 +1263,9 @@ impl App {
             }
             Event::Tick(2) => {
                 self.watchdog();
+                if self.poll_mode_save() {
+                    render(self);
+                }
                 if self.clear_waiting {
                     match self.writer.as_ref().map(Writer::status) {
                         Some(WriteStatus::Stored) => {
