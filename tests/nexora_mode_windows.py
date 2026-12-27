@@ -132,7 +132,8 @@ def run(export_v51=False):
         # and verify the application's fixed initial filename (Explorer may
         # display it with the selected JSON extension suppressed). Never pick
         # a generic/hidden search or address Edit, or an arbitrary combo.
-        if exporting and owned_modal(pick) and g.GetWindowText(pick)==save_title:
+        if exporting:
+            if not owned_modal(pick) or g.GetWindowText(pick)!=save_title:return None
             candidates=[]
             for field in descendants(pick):
                 if get_id(field)!=1001 or g.GetClassName(field).casefold()!="edit" or not is_active_control(field):continue
@@ -171,10 +172,23 @@ def run(export_v51=False):
         mark(label+":set-filename")
         if not send_bounded(field,c.WM_SETTEXT,0,expected):raise AssertionError("owned filename control rejected text")
         if read_text(field)!=expected:raise AssertionError("owned filename readback mismatch")
-        # Trigger the normal edit change notification as needed for Explorer
-        # dialogs whose Open button was disabled; still click the actual
-        # native enabled button, never post a fabricated dialog result.
-        if not child_by_id(pick,1,"Button"):
+        # The modern Save filename ComboBox can display WM_SETTEXT yet
+        # retain its prior selected item unless notified of real edit changes.
+        # Clear and insert via native edit operations (not global input) and
+        # verify both the same edit and its exact owned ComboBox text. Open's
+        # proven legacy path and enabled actual button policy remain intact.
+        if exporting:
+            combo=get_parent(field)
+            if not is_active_control(combo) or get_id(combo)!=0 or g.GetClassName(combo).casefold()!="combobox":
+                raise AssertionError("owned Save filename combo changed")
+            send_bounded(field,c.EM_SETSEL,0,-1)
+            send_bounded(field,c.EM_REPLACESEL,0,"")
+            if read_text(field)!="":raise AssertionError("Save edit clear notification failed")
+            send_bounded(field,c.EM_REPLACESEL,0,expected)
+            if read_text(field)!=expected or read_text(combo)!=expected:
+                raise AssertionError("Save edit/combo filename readback mismatch")
+            print("MODE_EXPORT_FILENAME_COMBO_VERIFIED=true",flush=True)
+        elif not child_by_id(pick,1,"Button"):
             send_bounded(field,c.EM_SETSEL,0,-1)
             send_bounded(field,c.EM_REPLACESEL,0,expected)
             if read_text(field)!=expected:raise AssertionError("filename edit notification readback mismatch")
@@ -254,6 +268,53 @@ def run(export_v51=False):
                 return current.read_bytes()==stored and selected.read_bytes()==fixture and json.loads(stored)==expected and not psutil.Process(shell.p.pid).children(recursive=True)
             def no_stage():
                 return not any(p.name.startswith(".nexora-mode-") for p in root.iterdir())
+            def export_status():
+                if not owned(shell.h):return "unavailable"
+                title=g.GetWindowText(shell.h)
+                # Fixed coarse codes only. No raw captions, paths, profile
+                # names or file contents. A prior status can be visible until
+                # the modal's new result is rendered; do not treat it as PASS.
+                for fragment,code in [
+                    ("Новый профиль оформления для NEXORA сохранён","published"),
+                    ("Файл уже существует. Выбери новое имя; существующий файл не изменён","collision"),
+                    ("Экспорт в NEXORA не выполнен. Новый профиль не создан","failed"),
+                    ("Экспорт не подтверждён: возможно, остался временный файл","cleanup-unconfirmed"),
+                    ("Публикация профиля не подтверждена","publication-unconfirmed"),
+                    ("Экспорт в NEXORA отменён. Файл не создан","cancelled"),
+                    ("Выбери обычный локальный каталог NTFS","path-denied"),
+                    ("Путь экспорта не принят","path-denied"),
+                    ("Не удалось сохранить сессию","session-write-error"),
+                ]:
+                    if fragment in title:return code
+                return "other"
+            def file_matches(path,data):
+                try:
+                    with path.open("rb") as exact:return exact.read(len(data)+1)==data
+                except OSError:return False
+            def wait_export_result(wanted,target,expected_bytes,expected_entries):
+                observations=[]
+                def observed():
+                    code=export_status()
+                    if not observations or observations[-1]!=code:
+                        if len(observations)<16:observations.append(code)
+                    return code==wanted
+                try:
+                    wait(observed,12)
+                finally:
+                    # Only known synthetic fixture booleans, no names/paths,
+                    # bounded reads of the requested target and source files.
+                    try:
+                        result={"wanted":wanted,"observed":observations,"terminal":export_status(),
+                            "requestedExists":target.exists(),"requestedExactExpected":file_matches(target,expected_bytes),
+                            "requestedExactExport":file_matches(target,browser_fixture),
+                            "doubledExtensionExists":target.with_name(target.name+".json").exists(),
+                            "defaultNameExists":(root/"nexora-browser-appearance.json").exists(),
+                            "unexpectedRootEntries":min(128,len({p.name for p in root.iterdir()}-expected_entries)),
+                            "stageAbsent":no_stage(),"sourceUnchanged":file_matches(selected,fixture),
+                            "profileUnchanged":file_matches(current,stored),"ownedModals":len(modals())}
+                        print("MODE_EXPORT_RESULT_DIAGNOSTICS="+json.dumps(result,ensure_ascii=True),flush=True)
+                    except Exception as diagnostic_error:
+                        print("MODE_EXPORT_RESULT_DIAGNOSTICS_ERROR="+type(diagnostic_error).__name__,flush=True)
             def export_preview():
                 mark("export:actual-preview")
                 preview=dialog(export_preview_title)
@@ -278,16 +339,16 @@ def run(export_v51=False):
             pick_file(collision,"export-collision",exporting=True);preview=export_preview()
             mark("export:actual-collision-confirm")
             post_click(wait(lambda:child_by_id(preview,1,"Button"),5));wait_closed(preview,export_preview_title)
-            wait(lambda:"Файл уже существует" in g.GetWindowText(shell.h),12)
-            export_record("explicit collision refuses overwrite and cleans stage",collision.read_bytes()==b"existing synthetic file" and exact_state() and no_stage())
+            wait_export_result("collision",collision,b"existing synthetic file",entries|{collision.name})
+            export_record("explicit collision refuses overwrite and cleans stage",collision.read_bytes()==b"existing synthetic file" and exact_state() and no_stage() and {p.name for p in root.iterdir()}==(entries|{collision.name}))
             output=root/"new-browser-mode.json"
             pick_file(output,"export-create",exporting=True);preview=export_preview()
             export_record("new output absent and session unchanged before confirm",not output.exists() and exact_state() and no_stage())
             mark("export:actual-create-confirm")
             post_click(wait(lambda:child_by_id(preview,1,"Button"),5));wait_closed(preview,export_preview_title)
-            wait(lambda:"Новый профиль оформления для NEXORA сохранён" in g.GetWindowText(shell.h),12)
+            wait_export_result("published",output,browser_fixture,entries|{collision.name,output.name})
             export_record("actual exported file identical to Rust fixture",output.read_bytes()==browser_fixture)
-            export_record("export preserves complete Browser profile/source and cleans stage",exact_state() and collision.read_bytes()==b"existing synthetic file" and no_stage() and not declined.exists())
+            export_record("export preserves complete Browser profile/source and cleans stage",exact_state() and collision.read_bytes()==b"existing synthetic file" and no_stage() and not declined.exists() and {p.name for p in root.iterdir()}==(entries|{collision.name,output.name}))
         frame=root/"synthetic-settings.png";shell.shot(frame)
         frame_sha=hashlib.sha256(frame.read_bytes()).hexdigest()
         mark("first-graceful-close")
