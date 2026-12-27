@@ -24,7 +24,7 @@ pub const QUICK1: usize = 68;
 pub const QUICK2: usize = 69;
 pub const SHORTCUT_TAB: usize = 320;
 pub const ACTION: usize = 340;
-pub const ACTIONS: usize = 7;
+pub const ACTIONS: usize = 8;
 pub const QUICK3: usize = 70;
 pub const ROW_UP: usize = 76;
 pub const ROW_DOWN: usize = 77;
@@ -38,6 +38,7 @@ pub const EXPORT: usize = 84;
 pub const FIND_DOCUMENT: usize = 85;
 pub const STARTUP: usize = 86;
 pub const IMPORT_NEXORA_MODE: usize = 87;
+pub const EXPORT_NEXORA_MODE: usize = 88;
 pub const SECTION: usize = 360;
 pub const SUMMARY: usize = 91;
 pub const FILTER_LABEL: usize = 95;
@@ -123,6 +124,7 @@ pub fn actions(app: &App) -> Vec<(usize, &'static str)> {
                 (RESET_DESIGN, "Сброс оформления"),
                 (EXPORT, "Экспорт JSON…"),
                 (IMPORT_NEXORA_MODE, "Импорт профиля NEXORA…"),
+                (EXPORT_NEXORA_MODE, "Экспорт в NEXORA…"),
             ],
             3 => vec![
                 (RESET_MODE, "Balanced"),
@@ -293,6 +295,10 @@ fn setting_row(a: &App, cmd: usize, name: &str) -> String {
         IMPORT_NEXORA_MODE => (
             "Импорт профиля NEXORA…".into(),
             "Только тема, акцент и движение",
+        ),
+        EXPORT_NEXORA_MODE => (
+            "Экспорт в NEXORA…".into(),
+            "Новый профиль: только оформление",
         ),
         RESET_DESIGN => (name.into(), "Вернуть исходный вид интерфейса"),
         MODE | RESET_MODE | CUSTOM | CUSTOM_TWO | CUSTOM_THREE => (
@@ -571,6 +577,7 @@ impl App {
             }
             EXPORT => self.export_appearance(),
             IMPORT_NEXORA_MODE => self.import_nexora_mode(),
+            EXPORT_NEXORA_MODE => self.export_nexora_mode(),
             EXIT_PAGE => self.exit_page(true),
             SETTINGS | APPEARANCE | PROFILE_PAGE => {
                 self.native.section = match c {

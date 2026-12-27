@@ -148,3 +148,60 @@ fn exact_theme_and_stable_palette_families_keep_both_contrasts() {
     }
     assert!(palette_hex(6, true).is_none());
 }
+
+#[test]
+fn browser_export_exact_fixture_and_all_portable_palette_families() {
+    use browser_core::appearance_handoff::{export_mode_profile, EXPORTED_MODE_NAME};
+    let before = Appearance {
+        startup_list: true,
+        layout: 2,
+        width: 264,
+        density: 1,
+        accent: 0,
+        reduced_motion: true,
+        theme: 1,
+    };
+    const BROWSER_EXPORT: &[u8] = include_bytes!("fixtures/nexora-browser-mode-export-v51.json");
+    assert_eq!(export_mode_profile(before).unwrap(), BROWSER_EXPORT);
+    // All thirty-six exact typed combinations round-trip, without exposing
+    // unrelated Browser fields or the live system/high-contrast theme.
+    for theme in 0..=2 {
+        for accent in 0..6 {
+            for reduced_motion in [false, true] {
+                let a = Appearance {
+                    theme,
+                    accent,
+                    reduced_motion,
+                    ..before
+                };
+                let bytes = export_mode_profile(a).unwrap();
+                assert!(bytes.len() <= MAX_MODE_BYTES);
+                assert_eq!(parse_mode_profile(&bytes).unwrap().appearance(a), a);
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json.as_object().unwrap().len(), 5);
+                assert_eq!(json["schema"], 1);
+                assert_eq!(json["name"], EXPORTED_MODE_NAME);
+                assert_eq!(json["theme"], ["Dark", "Light", "System"][theme as usize]);
+                assert_eq!(json["accent"], palette_hex(accent, false).unwrap());
+                assert_eq!(json["reduceMotion"], reduced_motion);
+                assert_eq!(
+                    bytes,
+                    export_mode_profile(Appearance {
+                        layout: 0,
+                        width: 160,
+                        density: 0,
+                        startup_list: false,
+                        ..a
+                    })
+                    .unwrap()
+                );
+            }
+        }
+    }
+    assert!(export_mode_profile(Appearance { theme: 3, ..before }).is_none());
+    assert!(export_mode_profile(Appearance {
+        accent: 6,
+        ..before
+    })
+    .is_none());
+}
