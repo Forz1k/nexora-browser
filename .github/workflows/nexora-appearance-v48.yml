@@ -1,0 +1,54 @@
+name: Exact local NEXORA appearance handoff
+on:
+  push:
+    branches: [integration/nexora-appearance-v48, feature/nexora-appearance-v48]
+permissions:
+  contents: read
+jobs:
+  appearance:
+    if: github.repository == 'Forz1k/nexora-browser' && github.event.repository.full_name == github.repository && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - run: rustup default 1.100.1
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked -- --nocapture
+      - run: cargo build --locked --release -p nexora
+      - run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+      - name: Native owned settings file dialog and persisted reopen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {throw 'Exact isolated hosted checkout required.'}
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          $fixture='crates/browser-core/tests/fixtures/nexora-mode-export-v47.json'
+          $sha=(Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+          if ($sha -cne '93A1F91581645AF28A1F7C011809FFA7E59C3E616D0D39556D9405469F823346') {throw 'Exact Studio export fixture mismatch.'}
+          $exe='target/release/nexora.exe'
+          $before=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if (@(Get-Process -Name nexora -ErrorAction SilentlyContinue).Count) {throw 'Preexisting Browser process in fixture.'}
+          $lines=@(python tests/nexora_mode_windows.py)
+          $code=$LASTEXITCODE
+          $lines|Write-Output
+          if ($code -ne 0) {throw 'Owned native handoff failed.'}
+          $result=@($lines|Where-Object {$_.StartsWith('NEXORA_MODE_HANDOFF_RESULT=')})
+          if ($result.Count -ne 1) {throw 'Missing unique native handoff receipt.'}
+          $r=$result[0].Substring('NEXORA_MODE_HANDOFF_RESULT='.Length)|ConvertFrom-Json
+          if ($r.source -cne $env:GITHUB_SHA -or $r.fixtureSha256.ToUpperInvariant() -cne $sha -or $r.frameSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+              $r.physical -ne $false -or $r.ownedScratchRemoved -ne $true -or $r.tabStateUnchanged -ne $true -or $r.noEngine -ne $true -or $r.sourceUnchanged -ne $true -or
+              $r.count -ne @($r.checks).Count -or $r.count -ne 16 -or @($r.checks|Sort-Object -Unique).Count -ne 14) {throw 'Incomplete native handoff evidence.'}
+          if (@(Get-Process -Name nexora -ErrorAction SilentlyContinue).Count) {throw 'Owned Browser process remains (do not name-kill).'}
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $before -or
+              (git rev-parse 'HEAD^{tree}').Trim() -cne $tree) {throw 'Candidate identity changed.'}
+          "NEXORA_MODE_HANDOFF_PROVENANCE="+([ordered]@{commit=$env:GITHUB_SHA;tree=$tree;exeSha256=$before;fixtureSha256=$sha;physical=$false;ownedProcessesGone=$true}|ConvertTo-Json -Compress)
+      # No public executable, installer, profile or screenshot artifacts.

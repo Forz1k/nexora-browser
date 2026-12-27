@@ -24,7 +24,7 @@ pub const QUICK1: usize = 68;
 pub const QUICK2: usize = 69;
 pub const SHORTCUT_TAB: usize = 320;
 pub const ACTION: usize = 340;
-pub const ACTIONS: usize = 6;
+pub const ACTIONS: usize = 7;
 pub const QUICK3: usize = 70;
 pub const ROW_UP: usize = 76;
 pub const ROW_DOWN: usize = 77;
@@ -37,6 +37,7 @@ pub const SYSTEM_THEME: usize = 83;
 pub const EXPORT: usize = 84;
 pub const FIND_DOCUMENT: usize = 85;
 pub const STARTUP: usize = 86;
+pub const IMPORT_NEXORA_MODE: usize = 87;
 pub const SECTION: usize = 360;
 pub const SUMMARY: usize = 91;
 pub const FILTER_LABEL: usize = 95;
@@ -65,6 +66,7 @@ pub struct Native {
     pub diagnostics: bool,
     pub undo: Option<(Page, usize, String)>,
     pub generation: u64,
+    pub handoff_pending: Option<browser_core::Appearance>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Item {
@@ -120,6 +122,7 @@ pub fn actions(app: &App) -> Vec<(usize, &'static str)> {
                 (MOTION, "Меньше движения"),
                 (RESET_DESIGN, "Сброс оформления"),
                 (EXPORT, "Экспорт JSON…"),
+                (IMPORT_NEXORA_MODE, "Импорт профиля NEXORA…"),
             ],
             3 => vec![
                 (RESET_MODE, "Balanced"),
@@ -286,6 +289,10 @@ fn setting_row(a: &App, cmd: usize, name: &str) -> String {
         EXPORT => (
             "Экспорт оформления".into(),
             "Новый локальный JSON без ссылок",
+        ),
+        IMPORT_NEXORA_MODE => (
+            "Импорт профиля NEXORA…".into(),
+            "Только тема, акцент и движение",
         ),
         RESET_DESIGN => (name.into(), "Вернуть исходный вид интерфейса"),
         MODE | RESET_MODE | CUSTOM | CUSTOM_TWO | CUSTOM_THREE => (
@@ -563,6 +570,7 @@ impl App {
                 self.dirty();
             }
             EXPORT => self.export_appearance(),
+            IMPORT_NEXORA_MODE => self.import_nexora_mode(),
             EXIT_PAGE => self.exit_page(true),
             SETTINGS | APPEARANCE | PROFILE_PAGE => {
                 self.native.section = match c {

@@ -2,7 +2,7 @@
 
 # NEXORA Browser 0.4
 
-The menu switches between top tabs and two sidebar layouts. Ctrl+I opens the native Resource Center. Settings → General can start in a local tab list without loading sites. Appearance changes apply to the existing native window. Ctrl+F opens in-page search when supported by the installed WebView2 runtime.
+The menu switches between top tabs and two sidebar layouts. Ctrl+I opens the native Resource Center. Settings → General can start in a local tab list without loading sites. Appearance changes apply to the existing native window. Ctrl+F opens in-page search when supported by the installed WebView2 runtime. The optional source-candidate [NEXORA appearance handoff](docs/nexora-appearance-handoff.md) imports only a user-selected existing Studio appearance profile after separate confirmation.
 
 V0.3: [Resource Engine](specs/003-resource-engine/ADR-001.md) · [Qualification](benchmarks/RESOURCE_LAB.md). Private QA, not release-approved.
 

@@ -1,4 +1,8 @@
 # 0.4 · native design, unreleased
+
+## V48 local Studio appearance handoff candidate
+
+Explicit native Settings import of existing NEXORA ModeProfile v1; strict local NTFS pin, typed theme/motion/approximate existing palette preview, separate confirmation and existing persistence. No sites, discovery, network, installed launch or automatic synchronization.
 Native horizontal/side/compact tab layouts, task pages, on-demand Resource Center, safe previews and appearance controls. Versioned safe tab descriptors, budget preferences, bounded recovery with same-controller readback. Protected documents, system title bar and default download denial retained. Hosted qualification and client qualification are separate.
 
 # 0.3 · private qualification
