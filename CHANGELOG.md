@@ -27,3 +27,6 @@ Lite benchmark protocol, isolated delivery and recovery tests. Not a signed rele
 
 ### 0.5 — candidate, not released
 Native Privacy section with local request interception, per-profile Basic opt-in, exact session-only site exceptions, committed site information and evidence counters. WebView2 zoom controls; file downloads still denied. Existing tab and reader lifecycle retained.
+
+### V51 source candidate
+- Optional reverse local appearance exchange: explicit native Save chooser and default-cancel typed preview export a new NEXORA ModeProfile JSON (only the theme, canonical palette-family accent and reduced motion, fixed generic name). No overwrite, automatic import, browsing-data transfer or installed-product binding. The prior Browser settings export remains unchanged.

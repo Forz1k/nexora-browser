@@ -25,3 +25,5 @@ actions are not started; an Office Lite hint is neither a cap nor measured savin
 0.3 resource qualification: segregate built-in read-only pages from unknown interactive sites. Gate any broader automation on editor/capture protection and independent client results.
 
 An optional data-only [local Studio appearance handoff](docs/nexora-appearance-handoff.md) is a separately qualified source candidate ahead of broader integrations; it does not activate accounts, installed IPC, background sync or browsing-state sharing.
+
+- V51 source candidate complements explicit local ModeProfile import with separately confirmed new-file export. Native exact hosted and NEXORA existing importer/preview verification required before acceptance; no installed cross-app binding or sync claimed.

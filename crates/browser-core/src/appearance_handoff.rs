@@ -1,9 +1,10 @@
-//! Explicit, data-only import of the existing NEXORA Studio ModeProfile v1.
+//! Explicit, data-only exchange using the existing NEXORA Studio ModeProfile v1.
 //! No commands, paths, profiles, URLs, model text or authority cross this boundary.
 use crate::Appearance;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const MAX_MODE_BYTES: usize = 4096;
+pub const EXPORTED_MODE_NAME: &str = "NEXORA Browser";
 
 // These are the six existing Win32 COLORREF palette families. Keep the
 // renderer and handoff mapping on the same table; high contrast remains native.
@@ -56,7 +57,7 @@ pub fn palette_hex(index: u8, light: bool) -> Option<String> {
         palette.dark
     })))
 }
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum StudioTheme {
     Dark,
     Light,
@@ -71,7 +72,7 @@ impl StudioTheme {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ModeWire {
     schema: u8,
@@ -162,4 +163,29 @@ pub fn parse_mode_profile(bytes: &[u8]) -> Option<ModeOffer> {
         accent: nearest(source_rgb),
         reduced_motion: wire.reduce_motion,
     })
+}
+
+/// Export only a portable appearance. The canonical dark-family accent is
+/// intentionally independent of the current native theme/high contrast; this
+/// preserves the selected family if the profile is explicitly imported back.
+/// No session, account, profile name, path or browsing data is an input.
+pub fn export_mode_profile(appearance: Appearance) -> Option<Vec<u8>> {
+    let theme = match appearance.theme {
+        0 => StudioTheme::Dark,
+        1 => StudioTheme::Light,
+        2 => StudioTheme::System,
+        _ => return None,
+    };
+    let wire = ModeWire {
+        schema: 1,
+        name: EXPORTED_MODE_NAME.into(),
+        theme,
+        accent: palette_hex(appearance.accent, false)?,
+        reduce_motion: appearance.reduced_motion,
+    };
+    let bytes = serde_json::to_vec_pretty(&wire).ok()?;
+    // The existing exact parser also verifies schema, bounded bytes and the
+    // stable original family, rather than introducing a second wire format.
+    let offer = parse_mode_profile(&bytes)?;
+    (offer.appearance(appearance) == appearance).then_some(bytes)
 }
