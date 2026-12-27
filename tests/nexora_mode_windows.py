@@ -125,9 +125,25 @@ def run(export_v51=False):
         g.PostMessage(shell.h,c.WM_COMMAND,44,0)
         return wait(lambda:owned(shell.control(346)) and g.IsWindowVisible(shell.control(346)) and
                     "Импорт профиля NEXORA" in shell.text(346),10)
-    def filename_control(pick):
-        # Identify ONLY the standard Explorer file-name subtree or legacy
-        # edt1, not the unrelated Search/Address edit. IDs from dlgs.h.
+    def filename_control(pick,exporting=False):
+        # The actual hosted Explorer Save dialog has a visible Edit id1001
+        # under a visible ComboBox id0, unlike Open's legacy 1148/1152 route.
+        # Restrict that alternative to this exact owned titled Save dialog
+        # and verify the application's fixed initial filename (Explorer may
+        # display it with the selected JSON extension suppressed). Never pick
+        # a generic/hidden search or address Edit, or an arbitrary combo.
+        if exporting and owned_modal(pick) and g.GetWindowText(pick)==save_title:
+            candidates=[]
+            for field in descendants(pick):
+                if get_id(field)!=1001 or g.GetClassName(field).casefold()!="edit" or not is_active_control(field):continue
+                combo=get_parent(field)
+                if not is_active_control(combo) or get_id(combo)!=0 or g.GetClassName(combo).casefold()!="combobox":continue
+                candidates.append(field)
+            if len(candidates)!=1:return None
+            field=candidates[0]
+            return field if read_text(field) in {"nexora-browser-appearance.json","nexora-browser-appearance"} else None
+        # Identify ONLY the standard Explorer Open file-name subtree or
+        # legacy edt1, not the unrelated Search/Address edit. IDs from dlgs.h.
         def is_filename(edit):
             current=edit;seen=set()
             while current and current!=pick and current not in seen and owned(current):
@@ -147,7 +163,8 @@ def run(export_v51=False):
             mark(label+":actual-cancel")
             post_click(wait(lambda:child_by_id(pick,2,"Button"),5));wait_closed(pick,title);return
         mark(label+":locate-filename")
-        field=wait(lambda:filename_control(pick),5)
+        field=wait(lambda:filename_control(pick,exporting),5)
+        if exporting:print("MODE_EXPORT_FILENAME_DEFAULT_MATCH=true",flush=True)
         # Report only the bounded field class/ID, never typed file path.
         print("MODE_IMPORT_FILENAME_CONTROL="+json.dumps({"id":get_id(field),"class":"Edit"}),flush=True)
         expected=str(path.resolve())
